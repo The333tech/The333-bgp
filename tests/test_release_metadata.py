@@ -207,6 +207,14 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.assertIn("apk upgrade --no-cache", portal_dockerfile)
         self.assertIn("user[[:space:]]", portal_dockerfile)
 
+    def test_runtime_package_updates_cannot_be_reused_from_ci_cache(self) -> None:
+        for path in ("docker/backend.Dockerfile", "portal/Dockerfile"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            self.assertRegex(text, r"(?m)^FROM .* AS runtime$")
+        for path in (".github/workflows/release.yml", ".github/workflows/ghcr-candidate.yml"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            self.assertIn("no-cache-filters: ${{ matrix.service != 'core' && 'runtime' || '' }}", text)
+
     def test_python_dependencies_are_hash_locked(self) -> None:
         direct = [
             line.strip()
