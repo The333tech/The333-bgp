@@ -202,8 +202,11 @@ export function providerDataTime(provider: ServiceProvider): { oldest: string | 
   }
   for (const source of provider.include_sources ?? []) dates.push(source.provenance?.fetched_at);
   for (const domain of provider.domain_stats ?? []) {
-    dates.push(domain.last_success_at);
-    if (domain.cache_hit || domain.stale_ips?.length) dates.push(domain.cache_oldest_at);
+    const cached = domain.cache_hit || Boolean(domain.stale_ips?.length);
+    const negative = domain.resolve_status === "no_ipv4" || domain.resolve_status === "not_found";
+    // A negative answer is dated, but cannot refresh addresses kept by DNS grace.
+    dates.push(negative && !cached ? domain.checked_at : domain.last_success_at);
+    if (cached) dates.push(domain.cache_oldest_at);
   }
   const valid = dates.filter((date): date is string => typeof date === "string" && Number.isFinite(Date.parse(date)));
   valid.sort((a, b) => Date.parse(a) - Date.parse(b));

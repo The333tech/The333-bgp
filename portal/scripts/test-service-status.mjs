@@ -103,6 +103,37 @@ test("a DNS timeout with usable grace is cached, not freshly checked", () => {
   assert.equal(providerDataTime(provider).oldest, old);
 });
 
+test("terminal negative DNS answers have a known check time without inventing success", () => {
+  for (const resolve_status of ["no_ipv4", "not_found"]) {
+    const negative = { domain: "empty.example", resolve_status, checked_at: recent,
+      last_success_at: null, cache_hit: false, resolve_errors: [], error: null };
+    const provider = remote({ type: "dns_domains", domain_stats: [
+      { domain: "valid.example", resolve_status: "resolved", last_success_at: recent }, negative,
+    ] });
+    assert.deepEqual(providerDataTime(provider), { oldest: recent, incomplete: false });
+    assert.equal(providerDataStatus(provider).kind, "checked");
+    assert.equal(serviceDataStatus(runtime(provider)).kind, "checked");
+    assert.equal(negative.last_success_at, null);
+    const empty = { ...provider, accepted: 0, domain_stats: [negative] };
+    assert.equal(providerDataStatus(empty).kind, "empty");
+    assert.equal(serviceDataStatus(runtime(empty)).kind, "empty");
+  }
+});
+
+test("negative DNS replies do not renew grace or hide missing and invalid dates", () => {
+  const negative = { resolve_status: "no_ipv4", checked_at: recent, last_success_at: old,
+    cache_hit: true, stale_ips: ["8.8.8.8"], cache_oldest_at: old };
+  assert.deepEqual(providerDataTime(remote({ domain_stats: [negative] })), { oldest: old, incomplete: false });
+  for (const checked_at of [undefined, "invalid"]) {
+    assert.equal(providerDataTime(remote({ domain_stats: [
+      { resolve_status: "no_ipv4", checked_at, last_success_at: null },
+    ] })).incomplete, true);
+  }
+  assert.equal(providerDataTime(remote({ domain_stats: [
+    { resolve_status: "timeout", checked_at: recent, last_success_at: null },
+  ] })).incomplete, true);
+});
+
 test("unknown source dates are not replaced by the calculation time", () => {
   const provider = remote({ source: { source_url: "https://example.com/list" } });
   assert.equal(providerDataTime(provider).oldest, null);
