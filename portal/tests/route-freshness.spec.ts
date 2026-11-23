@@ -156,6 +156,8 @@ test("peer sessions are distinct from daemon availability and do not change read
   established = 1;
   await page.reload();
   await expect(facts).toContainText("BGP: пиры: 1/2");
+  await expect(page.locator(".ops-status-card")).toContainText("Пиры BGP");
+  await expect(page.locator(".dashboard")).not.toContainText("undefined");
   await expect(page.locator(".sidebar-runtime-grid").getByText("пиры: 1/2", { exact: true })).toHaveClass("warn");
   await page.screenshot({ path: testInfo.outputPath("bgp-sessions-desktop.png"), fullPage: true });
   available = false;

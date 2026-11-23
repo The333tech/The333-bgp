@@ -2283,7 +2283,7 @@ function Dashboard({ data }: { data: PortalData }) {
     ? servicesCache?.enabled_count ?? enabledServicesFromState.length
     : serviceRoutes?.enabled_count ?? activeServices.length;
   const totalModuleCount = services
-    ? serviceCatalog.length || servicesCache?.services_count
+    ? serviceCatalog.length || servicesCache?.services_count || 0
     : serviceRoutes?.services_count ?? (serviceStats.length || "—");
   const backendOk = ready !== null || diagnostics?.ok === true;
   const bgpReady = bgpAvailable(data);
@@ -2312,9 +2312,9 @@ function Dashboard({ data }: { data: PortalData }) {
 3. Свежие ошибки backend в docker logs.`
     },
     {
-      label: "BGP",
-      detail: ready?.publication?.mode === "paused" ? "публикация остановлена" : bgpReady === true ? "GoBGP доступен" : bgpReady === false ? "GoBGP недоступен" : "нет данных GoBGP",
-      tone: ready?.publication?.mode === "paused" ? "warn" : statusClass(bgpReady),
+      label: "GoBGP",
+      detail: bgpReady === true ? "GoBGP доступен" : bgpReady === false ? "GoBGP недоступен" : "нет данных GoBGP",
+      tone: statusClass(bgpReady),
       help: bgpReady === true ? undefined : `BGP:
 Источник данных: /backend/ready
 gobgp_ready=${String(ready?.gobgp_ready ?? "нет данных")}
@@ -2323,6 +2323,17 @@ gobgp_ready=${String(ready?.gobgp_ready ?? "нет данных")}
 1. Контейнер the333-gobgp-core.
 2. BGP-сессию с MikroTik.
 3. Ошибки в docker logs the333-gobgp-core.`
+    },
+    {
+      label: "Пиры BGP",
+      detail: bgpLabel(data),
+      tone: bgpTone(data),
+      help: bgpTone(data) === "ok" ? undefined : `Соединения с роутерами проверяются отдельно от процесса GoBGP.
+Источник данных: /backend/api/diagnostics, bgp_sessions.
+
+Проверьте включённые пиры, их адреса, ASN и состояние established в разделе «Подключения».
+На MikroTik: /routing/bgp/session/print detail.
+Пиры, отключённые пользователем, автоматически не включаются.`
     },
     {
       label: "RIB и опубликованные",
@@ -2488,7 +2499,7 @@ ${broadRiskModules.map((service) => `- ${service.title ?? service.id}`).join("\n
 1. Действительно ли эти модули нужно держать включёнными.
 2. Предпросмотр применения маршрутов перед обновлением.`;
   const backendStatusHelp = statusItems.find((item) => item.label === "Backend API")?.help;
-  const bgpStatusHelp = statusItems.find((item) => item.label === "BGP")?.help;
+  const bgpStatusHelp = statusItems.find((item) => item.label === "Пиры BGP")?.help;
   const ribStatusHelp = statusItems.find((item) => item.label === "RIB и опубликованные")?.help;
   const heroAttentionHelp = attentionIssueCount > 0
     ? `Требует внимания:
