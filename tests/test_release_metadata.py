@@ -215,6 +215,12 @@ class ReleaseMetadataTests(unittest.TestCase):
             text = (ROOT / path).read_text(encoding="utf-8")
             self.assertIn("no-cache-filters: ${{ matrix.service != 'core' && 'runtime' || '' }}", text)
 
+    def test_nginx_pin_cannot_regress_before_security_fixes(self) -> None:
+        text = (ROOT / "portal/Dockerfile").read_text(encoding="utf-8")
+        version = re.search(r"(?m)^FROM nginx:(\d+)\.(\d+)\.(\d+)-alpine3\.\d+@sha256:[a-f0-9]{64} AS runtime$", text)
+        self.assertIsNotNone(version)
+        self.assertGreaterEqual(tuple(map(int, version.groups())), (1, 30, 7))
+
     def test_python_dependencies_are_hash_locked(self) -> None:
         direct = [
             line.strip()
