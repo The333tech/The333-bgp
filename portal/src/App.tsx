@@ -1,6 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { createPortal } from "react-dom";
+import { bgpSessionView } from "./components/bgpStatusLogic";
 import {
   IconApps,
   IconAlertTriangle,
@@ -93,9 +94,11 @@ function bgpAvailable(data: PortalData): boolean | undefined {
 }
 
 function bgpLabel(data: PortalData): string {
-  if (data.ready?.publication?.mode === "paused") return "пауза";
-  const available = bgpAvailable(data);
-  return available === true ? "онлайн" : available === false ? "офлайн" : "нет данных";
+  return bgpSessionView(bgpAvailable(data), data.ready?.publication?.mode === "paused", data.diagnostics?.bgp_sessions).label;
+}
+
+function bgpTone(data: PortalData): "ok" | "warn" {
+  return bgpSessionView(bgpAvailable(data), data.ready?.publication?.mode === "paused", data.diagnostics?.bgp_sessions).healthy ? "ok" : "warn";
 }
 
 type ServiceCatalogItem = {
@@ -2502,7 +2505,7 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
     },
     {
       key: "bgp",
-      tone: ready?.publication?.mode === "paused" ? "warn" : statusClass(bgpReady),
+      tone: bgpTone(data),
       text: `BGP: ${bgpLabel(data)}`,
       help: bgpReady === true ? undefined : bgpStatusHelp
     },
@@ -3883,6 +3886,13 @@ function RoutesPage({
                   <code>{item.address}</code>
                   <span>{item.match_count ? `${formatCount(item.match_count)} совпадений` : "совпадений нет"}</span>
                 </div>
+                {lookupData.origin_available && item.match_count > 0 && (
+                  <p className="route-lookup-caveat">
+                    Источники адреса: {(item.origins ?? []).map((origin) =>
+                      `${origin.kind === "service" ? "модуль" : "источник"} «${origin.title}»`
+                    ).join(", ") || "не определены"}.
+                  </p>
+                )}
                 {item.matches.map((match, index) => (
                   <div className="route-lookup-match" key={match.prefix}>
                     <code>{match.prefix}</code>
@@ -3917,7 +3927,7 @@ function RoutesPage({
             {lookupData.addresses.length > 0 && lookupData.addresses.every((item) => item.match_count === 0) && (
               <p className="route-lookup-caveat">В последнем успешном наборе нет маршрута для этих адресов. Проверка VPN-пути через The333-BGP для них неприменима.</p>
             )}
-            {lookupData.addresses.some((item) => item.match_count > 0) && <p className="route-lookup-caveat">Пробник устанавливает только TCP-соединение с выбранным публичным IPv4:443 из контейнера Backend. Сервис может не принимать соединения на 443. Успех не доказывает приём маршрута MikroTik или выход LAN-клиента через VPN. Исходный источник префикса в снимке не сохранён.</p>}
+            {lookupData.addresses.some((item) => item.match_count > 0) && <p className="route-lookup-caveat">Пробник устанавливает только TCP-соединение с выбранным публичным IPv4:443 из контейнера Backend. Сервис может не принимать соединения на 443. Успех не доказывает приём маршрута MikroTik или выход LAN-клиента через VPN. {!lookupData.origin_available && "Исходный источник префикса в снимке не сохранён или не подтверждён."}</p>}
             {lookupData.addresses.some((item) => item.matches.length > 0) && <RoutePathDiagnostics key={`${lookupData.normalized}|${lookupData.checked_at}`} lookup={lookupData} />}
           </div>
         )}
@@ -4321,8 +4331,8 @@ function DiagnosticsPage({ data, auth }: { data: PortalData; auth: AuthState | n
         <MetricCard
           label="GoBGP"
           value={bgpLabel(data)}
-          note="Состояние Backend API"
-          tone={data.ready?.publication?.mode === "paused" ? "warn" : statusClass(bgpAvailable(data))}
+          note="Установленные / включённые BGP-сессии"
+          tone={bgpTone(data)}
         />
         <MetricCard
           label="Маршрутов в RIB"
@@ -7516,7 +7526,7 @@ function AppShell({
             </div>
             <div>
               <span>BGP</span>
-              <strong className={data.ready?.publication?.mode === "paused" ? "warn" : statusClass(bgpAvailable(data))}>
+              <strong className={bgpTone(data)}>
                 {bgpLabel(data)}
               </strong>
             </div>
@@ -7635,7 +7645,7 @@ function AppShell({
           </div>
           <div>
             <span>BGP</span>
-            <strong className={data.ready?.publication?.mode === "paused" ? "warn" : statusClass(bgpAvailable(data))}>{bgpLabel(data)}</strong>
+            <strong className={bgpTone(data)}>{bgpLabel(data)}</strong>
           </div>
           <div>
             <span>Маршруты</span>

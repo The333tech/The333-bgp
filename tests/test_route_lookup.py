@@ -71,6 +71,26 @@ class RouteLookupTests(unittest.TestCase):
         self.assertEqual(payload["addresses"][0]["match_count"], 0)
         self.mock_rib.assert_not_called()
 
+    def test_origins_are_from_same_saved_snapshot_and_only_for_routed_addresses(self) -> None:
+        from app.route_origins import origin_collection, record_origin
+        import ipaddress
+
+        with origin_collection(), patch.object(main, "LAST_GOOD_FILE", self.snapshot.parent / "prefixes.txt"):
+            record_origin("source", "saved", "Saved list", {ipaddress.IPv4Network("1.1.1.0/24")})
+            main.write_last_good_snapshot(["1.1.1.128/25"], {})
+        with patch.object(main, "collect_static_prefixes", side_effect=AssertionError("must not refetch")):
+            payload = self.lookup("1.1.1.200").json()
+        self.assertTrue(payload["origin_available"])
+        self.assertEqual(payload["addresses"][0]["origins"], [{"kind": "source", "id": "saved", "title": "Saved list"}])
+        self.assertEqual(self.lookup("1.1.1.10").json()["addresses"][0]["origins"], [])
+
+        snapshot = main.read_json(self.snapshot, {})
+        snapshot["origins"]["route_plan_sha256"] = "wrong-generation"
+        main.write_json_atomic(self.snapshot, snapshot)
+        payload = self.lookup("1.1.1.200").json()
+        self.assertFalse(payload["origin_available"])
+        self.assertEqual(payload["addresses"][0]["match_count"], 1)
+
     def test_unavailable_rib_never_looks_confirmed(self) -> None:
         self.save_snapshot()
         self.mock_rib.side_effect = RuntimeError("private CLI detail")

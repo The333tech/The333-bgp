@@ -87,6 +87,7 @@ class RouteExclusionWorkflowTests(unittest.TestCase):
 
     def test_failed_apply_leaves_pending_and_blocks_auto_update(self) -> None:
         preview = main.preview_route_exclusions(["1.1.1.0/25"])
+        original_snapshot = main.LAST_GOOD_SNAPSHOT_FILE.read_bytes()
         with (
             patch.object(main, "create_system_backup", return_value={"backup_name": "before.zip"}),
             patch.object(main, "apply_prefixes", side_effect=RuntimeError("router offline")),
@@ -97,6 +98,7 @@ class RouteExclusionWorkflowTests(unittest.TestCase):
                     preview["change"]["current_sha256"], preview["change"]["candidate_sha256"],
                 )
         self.assertIsNotNone(main.read_route_exclusions_state()["pending"])
+        self.assertEqual(main.LAST_GOOD_SNAPSHOT_FILE.read_bytes(), original_snapshot)
         with self.assertRaisesRegex(RuntimeError, "не завершено"):
             main.update_now(trigger="auto")
 

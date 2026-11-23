@@ -36,6 +36,7 @@ from app.maintenance import ACTIVE_STATUSES, MaintenanceBusy, mutation_lease, re
 from app.update_failures import public_failure
 from app.update_storage import RESERVE as UPDATE_DISK_RESERVE, configured_floor, filesystem_reserve
 from app.route_policy import assess_route_change, normalize_exclusions, route_plan_sha256, subtract_exclusions
+from app.route_origins import RouteOrigins, capture_route_origins, captured_origins, lookup_origins, origin_collection, read_origins, record_origin
 from app.session_store import SessionStore, load_or_create_salt
 
 
@@ -1294,6 +1295,40 @@ def gobgp_peer_inventory() -> dict[str, int]:
     return inventory
 
 
+def gobgp_session_summary() -> dict[str, Any]:
+    summary = {"available": False, "configured": None, "enabled": None,
+               "established": None, "disabled": None, "unknown": None, "checked_at": now_iso()}
+    try:
+        result = run_cmd(gobgp_cli_args(["-j", "neighbor"]), timeout=5)
+        if result.returncode != 0 or len(result.stdout) > 1024 * 1024:
+            return summary
+        peers = json.loads(result.stdout)
+        if not isinstance(peers, list) or len(peers) > 1024:
+            return summary
+        seen = set()
+        enabled = established = disabled = unknown = 0
+        for peer in peers:
+            state = peer["state"]
+            address = str(ipaddress.ip_address(state["neighbor_address"]))
+            if address in seen:
+                return summary
+            seen.add(address)
+            admin = state.get("admin_state", 0)
+            session = state.get("session_state", 0)
+            if type(admin) is not int or admin not in (0, 1, 2, 3):
+                return summary
+            if type(session) is not int or session not in range(7):
+                return summary
+            enabled += admin == 1
+            disabled += admin in (2, 3)
+            established += admin == 1 and session == 6
+            unknown += admin == 0 or (admin == 1 and session == 0)
+        return {**summary, "available": True, "configured": len(peers), "enabled": enabled,
+                "established": established, "disabled": disabled, "unknown": unknown}
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return summary
+
+
 def ensure_gobgp_peers_disabled(inventory: dict[str, int] | None = None) -> None:
     peers = gobgp_peer_inventory() if inventory is None else inventory
     pending = [address for address, admin in peers.items() if admin != 2]
@@ -2050,6 +2085,7 @@ def collect_static_prefixes_from_sources(sources: list[dict[str, Any]]) -> tuple
 
     for source in sources:
         source_prefixes, stat = collect_one_source(source)
+        record_origin("source", str(source.get("name", "")), str(source.get("name", "")), source_prefixes)
         collected.update(source_prefixes)
         if stat["accepted"] > 0 and stat["error"] is None:
             stat["selected"] = True
@@ -2261,6 +2297,7 @@ def collect_prefixes_for_source_names(source_names: list[str]) -> tuple[set[ipad
 
         found.add(name)
         source_prefixes, stat = collect_one_source(source)
+        record_origin("source", name, name, source_prefixes)
         collected.update(source_prefixes)
         stat["selected"] = len(source_prefixes) > 0 and stat.get("error") is None
         stats.append(stat)
@@ -2326,6 +2363,7 @@ def collect_prefixes_for_service_ids(service_ids: list[str]) -> tuple[set[ipaddr
             if provider_stat.get("error"):
                 provider_errors.append(f"{provider_stat.get('name')}: {provider_stat.get('error')}")
 
+        record_origin("service", service_id, str(service.get("title", service_id)), service_prefixes)
         collected.update(service_prefixes)
         stats.append(
             {
@@ -2556,6 +2594,7 @@ def write_last_good_snapshot(
             "version": 1,
             "prefixes": normalized_prefixes,
             "route_communities": normalized_communities,
+            "origins": captured_origins(normalized_communities),
             "updated_at": now_iso(),
         },
     )
@@ -4395,12 +4434,13 @@ def apply_route_exclusions(
         backup = create_system_backup(trigger="route_exclusions", reason="before route exclusion change")
         state["pending"] = {"exclusions": preview["exclusions"], "started_at": now_iso()}
         write_json_atomic(ROUTE_EXCLUSIONS_FILE, state)
-        candidate, _ = collect_route_policy_candidate(preview["exclusions"])
-        if route_plan_sha256(candidate) != candidate_sha256:
-            raise RoutePolicyReviewRequired("changed_after_backup")
-        prefixes = sort_prefixes(candidate)
-        apply_result = apply_prefixes(prefixes, route_communities=candidate)
-        write_last_good_snapshot(prefixes, candidate)
+        with origin_collection():
+            candidate, _ = collect_route_policy_candidate(preview["exclusions"])
+            if route_plan_sha256(candidate) != candidate_sha256:
+                raise RoutePolicyReviewRequired("changed_after_backup")
+            prefixes = sort_prefixes(candidate)
+            apply_result = apply_prefixes(prefixes, route_communities=candidate)
+            write_last_good_snapshot(prefixes, candidate)
         state["active"] = preview["exclusions"]
         state["pending"] = None
         write_json_atomic(ROUTE_EXCLUSIONS_FILE, state)
@@ -4515,6 +4555,7 @@ def record_route_job_stage(stage: str) -> None:
 
 
 @service_dns_collection()
+@capture_route_origins
 def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", allow_large: bool = False) -> dict[str, Any]:
     if publication_is_paused():
         raise PublicationPaused("Публикация маршрутов приостановлена. Возобновите её явно.")
@@ -5008,6 +5049,7 @@ def build_diagnostics_payload() -> dict[str, Any]:
         "gobgp_global": None,
         "gobgp_neighbor": None,
         "gobgp_neighbor_detail": None,
+        "bgp_sessions": gobgp_session_summary(),
         "advertised_routes_summary": summarize_prefixes(advertised_routes),
         "last_good_routes_summary": summarize_prefixes(last_good_routes),
         "sources_count": len(sources) if isinstance(sources, list) else None,
@@ -6847,7 +6889,7 @@ def route_set_meta() -> list[dict[str, Any]]:
     ]
 
 
-def route_lookup_snapshot() -> tuple[list[tuple[ipaddress.IPv4Network, list[str]]], str | None]:
+def route_lookup_snapshot() -> tuple[list[tuple[ipaddress.IPv4Network, list[str]]], str | None, RouteOrigins | None]:
     if not LAST_GOOD_SNAPSHOT_FILE.is_file():
         raise HTTPException(status_code=503, detail="Сохранённый снимок маршрутов пока недоступен.")
     try:
@@ -6872,7 +6914,8 @@ def route_lookup_snapshot() -> tuple[list[tuple[ipaddress.IPv4Network, list[str]
         if not isinstance(attributes, list) or any(not isinstance(item, str) for item in attributes):
             raise HTTPException(status_code=503, detail="Атрибуты сохранённого снимка повреждены.")
         routes.append((network, attributes))
-    return routes, snapshot.get("updated_at") if isinstance(snapshot.get("updated_at"), str) else None
+    origins = read_origins(snapshot.get("origins"), {str(network): attributes for network, attributes in routes})
+    return routes, snapshot.get("updated_at") if isinstance(snapshot.get("updated_at"), str) else None, origins
 
 
 def route_lookup_host(query: str) -> tuple[str, str]:
@@ -6922,7 +6965,7 @@ async def api_route_probe(request: Request, _: str = Depends(require_auth)) -> J
     if not is_public_remote_ip(str(address)):
         raise HTTPException(status_code=400, detail="Проверять можно только публичный адрес IPv4.")
 
-    routes, _ = route_lookup_snapshot()
+    routes, _, _ = route_lookup_snapshot()
     matching_prefixes = {str(network) for network, _ in routes if address in network}
     if not matching_prefixes:
         raise HTTPException(status_code=409, detail="Адрес отсутствует в последнем успешном наборе маршрутов.")
@@ -6967,7 +7010,7 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
     if not query or len(query) > 253:
         raise HTTPException(status_code=400, detail="Введите адрес IPv4 или полное имя домена.")
     kind, normalized = route_lookup_host(query)
-    routes, snapshot_at = route_lookup_snapshot()
+    routes, snapshot_at, origins = route_lookup_snapshot()
 
     dns_error = None
     dns_truncated = False
@@ -7000,6 +7043,7 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
         has_matches = has_matches or bool(matches)
         results.append({
             "address": address,
+            "origins": lookup_origins(origins, ip) if matches else [],
             "probe_allowed": is_public_remote_ip(address),
             "matches": [{"prefix": str(network), "communities": communities, "in_gobgp_rib": None}
                         for network, communities in matches[:16]],
@@ -7032,7 +7076,7 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
         "rib_checked": rib_checked,
         "rib_error": rib_error,
         "publication_mode": read_publication_control()["mode"],
-        "origin_available": False,
+        "origin_available": origins is not None,
     }, headers={"Cache-Control": "no-store"})
 
 
@@ -9660,6 +9704,7 @@ def build_service_routes(enabled_only: bool = True) -> dict[str, Any]:
         if provider_errors:
             service_stat["error"] = "; ".join(provider_errors[:5])
 
+        record_origin("service", service_id, str(service.get("title", service_id)), service_prefixes)
         collected.update(service_prefixes)
         service_stats.append(service_stat)
 

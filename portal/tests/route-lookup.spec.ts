@@ -16,9 +16,10 @@ test("explains longest saved prefix without claiming router state", async ({ pag
     if (path === "/api/routes/lookup") return route.fulfill({ json: {
       ok: true, kind: "ip", query: route.request().postDataJSON().query, normalized: "1.1.1.42",
       snapshot_updated_at: "2026-09-29T00:00:00Z", snapshot_route_count: 3,
-      checked_at: "2026-09-29T01:00:00Z", dns_error: null, origin_available: false,
+      checked_at: "2026-09-29T01:00:00Z", dns_error: null, origin_available: true,
       rib_checked: true, rib_error: null, publication_mode: "publishing",
-      addresses: [{ address: "1.1.1.42", probe_allowed: true, match_count: 2, matches: [
+      addresses: [{ address: "1.1.1.42", probe_allowed: true, match_count: 2,
+        origins: [{ kind: "source", id: "list-a", title: "List A" }, { kind: "service", id: "cdn", title: "Shared CDN" }], matches: [
         { prefix: "1.1.1.0/24", communities: ["64500:510:1"], in_gobgp_rib: true },
         { prefix: "1.1.0.0/16", communities: [], in_gobgp_rib: false },
       ] }],
@@ -39,7 +40,8 @@ test("explains longest saved prefix without claiming router state", async ({ pag
   await expect(panel).toContainText("GoBGP RIB: префикс найден");
   await expect(panel).toContainText("GoBGP RIB: префикс отсутствует");
   await expect(panel).toContainText("свежий AWG handshake");
-  await expect(panel).toContainText("источник префикса");
+  await expect(panel).toContainText("Источники адреса: источник «List A», модуль «Shared CDN»");
+  await expect(panel).not.toContainText("источник префикса в снимке не сохранён");
   await expect(panel).toContainText("не подтверждает приём роутером");
   await expect(panel).not.toContainText("TCP/443 из Backend доступен");
   await panel.getByRole("button", { name: "Проверить TCP/443" }).click();

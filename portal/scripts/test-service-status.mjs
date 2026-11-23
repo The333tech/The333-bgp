@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { bgpSessionView } from "../src/components/bgpStatusLogic.ts";
 import {
   countProviderWarnings, countServiceWarnings, countServiceErrors,
   providerDataStatus, providerDataTime, providerSelectionText,
@@ -7,6 +8,19 @@ import {
 } from "../src/components/serviceStatusLogic.ts";
 
 const old = "2026-10-01T10:00:00Z";
+test("GoBGP availability never substitutes for established peer sessions", () => {
+  const summary = { available: true, configured: 2, enabled: 2, established: 2, disabled: 0, unknown: 0, checked_at: "now" };
+  assert.equal(bgpSessionView(true, false, summary).healthy, true);
+  for (const sessions of [undefined, { ...summary, available: false }, { ...summary, established: 1 },
+    { ...summary, configured: 0, enabled: 0, established: 0 }, { ...summary, unknown: 1 },
+    { ...summary, established: 3 }, { ...summary, enabled: -1 }]) {
+    assert.equal(bgpSessionView(true, false, sessions).healthy, false);
+  }
+  assert.equal(bgpSessionView(true, true, summary).label, "пауза");
+  assert.equal(bgpSessionView(false, false, summary).healthy, false);
+  assert.equal(bgpSessionView(undefined, false, summary).healthy, false);
+  assert.equal(bgpSessionView(true, false, { ...summary, enabled: 0, established: 0, disabled: 2 }).label, "пиры отключены");
+});
 const recent = "2026-10-16T10:00:00Z";
 const remote = (changes = {}) => ({
   type: "geosite_plain", accepted: 5, warnings_count: 0,
