@@ -202,18 +202,18 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.assertNotIn("python", gobgp.lower())
         self.assertNotIn("VCS_REF", core_service)
         self.assertIn('org.opencontainers.image.revision="${GOBGP_REF}"', gobgp)
-        self.assertIn("GOBGP_CORE_IMAGE_VERSION=4.9.0-r2", gobgp)
+        self.assertIn("GOBGP_CORE_IMAGE_VERSION=4.9.0-r3", gobgp)
         portal_dockerfile = (ROOT / "portal" / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("apk upgrade --no-cache", portal_dockerfile)
         self.assertIn("user[[:space:]]", portal_dockerfile)
 
     def test_runtime_package_updates_cannot_be_reused_from_ci_cache(self) -> None:
-        for path in ("docker/backend.Dockerfile", "portal/Dockerfile"):
+        for path in ("docker/backend.Dockerfile", "docker/gobgp.Dockerfile", "portal/Dockerfile"):
             text = (ROOT / path).read_text(encoding="utf-8")
             self.assertRegex(text, r"(?m)^FROM .* AS runtime$")
         for path in (".github/workflows/release.yml", ".github/workflows/ghcr-candidate.yml"):
             text = (ROOT / path).read_text(encoding="utf-8")
-            self.assertIn("no-cache-filters: ${{ matrix.service != 'core' && 'runtime' || '' }}", text)
+            self.assertIn("no-cache-filters: runtime", text)
 
     def test_nginx_pin_cannot_regress_before_security_fixes(self) -> None:
         text = (ROOT / "portal/Dockerfile").read_text(encoding="utf-8")
@@ -305,7 +305,7 @@ class ReleaseMetadataTests(unittest.TestCase):
 
         self.assertEqual(compose.count("GOBGP_VERSION: v4.9.0"), 2)
         self.assertNotIn("GOBGP_VERSION: v4.7.0", compose)
-        self.assertIn("GOBGP_CORE_IMAGE_VERSION:-4.9.0-r2", compose)
+        self.assertIn("GOBGP_CORE_IMAGE_VERSION:-4.9.0-r3", compose)
 
         self.assertIn('rev-parse "refs/tags/${GOBGP_VERSION}"', build_script)
         self.assertIn('test "$(git -C /src/gobgp rev-parse HEAD)" = "${GOBGP_REF}"', build_script)

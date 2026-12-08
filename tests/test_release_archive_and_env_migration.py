@@ -119,7 +119,7 @@ class EnvMigrationTests(unittest.TestCase):
                 migrated,
             )
             self.assertIn("BGP_TCP_MD5_CONFIGURED=true", migrated)
-            self.assertIn("GOBGP_CORE_IMAGE_VERSION=4.9.0-r2", migrated)
+            self.assertIn("GOBGP_CORE_IMAGE_VERSION=4.9.0-r3", migrated)
             self.assertIn("BGP_DOCKER_BRIDGE_HOPS=2", migrated)
             self.assertIn("BGP_TTL_SECURITY_ENABLED=true", migrated)
             self.assertIn("UPDATE_MIN_FREE_BYTES=1073741824", migrated)
@@ -167,7 +167,7 @@ class EnvMigrationTests(unittest.TestCase):
             self.assertIn("SERVICE_DNS_QUERY_TIMEOUT_SECONDS=5\n", migrated)
             self.assertIn("SERVICE_DNS_PROVIDER_TIMEOUT_SECONDS=60\n", migrated)
             self.assertIn("SERVICE_DNS_COLLECTION_TIMEOUT_SECONDS=180\n", migrated)
-            self.assertIn("GOBGP_CORE_IMAGE_VERSION=4.9.0-r2", migrated)
+            self.assertIn("GOBGP_CORE_IMAGE_VERSION=4.9.0-r3", migrated)
             self.assertIn("UPDATE_MIN_FREE_BYTES=1073741824", migrated)
 
     def test_migration_preserves_custom_update_disk_floor(self) -> None:

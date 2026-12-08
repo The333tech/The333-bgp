@@ -16,9 +16,9 @@ RUN apk add --no-cache ca-certificates git
 COPY docker/build-gobgp.sh /usr/local/bin/build-gobgp
 RUN /bin/sh /usr/local/bin/build-gobgp
 
-FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 AS runtime
 
-ARG GOBGP_CORE_IMAGE_VERSION=4.9.0-r2
+ARG GOBGP_CORE_IMAGE_VERSION=4.9.0-r3
 ARG GOBGP_VERSION=v4.9.0
 ARG GOBGP_TAG_REF=96ef11aedd066031f1bacb2c587baaa769ba07eb
 ARG GOBGP_REF=01c5c4c27f9a1ac3b5927f433b5115f9b0eee791
