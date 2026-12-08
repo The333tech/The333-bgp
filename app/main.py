@@ -592,7 +592,7 @@ def read_product_version() -> str:
     except Exception:
         pass
 
-    return "0.94.3b"
+    return "0.95b"
 
 
 def product_version_weight(value: str) -> tuple[int, int, int, int]:
