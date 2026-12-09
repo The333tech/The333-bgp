@@ -73,6 +73,7 @@ required_files=(
   "requirements.txt"
   "requirements.in"
   "app/main.py"
+  "app/route_origins.py"
   "app/dns_resolver.py"
   "app/maintenance.py"
   "app/session_store.py"

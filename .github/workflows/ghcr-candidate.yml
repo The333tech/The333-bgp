@@ -56,7 +56,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -78,8 +78,9 @@ jobs:
           build-args: |
             PRODUCT_VERSION=${{ steps.version.outputs.version }}
             VCS_REF=${{ github.sha }}
-            GOBGP_CORE_IMAGE_VERSION=4.9.0-r2
+            GOBGP_CORE_IMAGE_VERSION=4.9.0-r3
           cache-from: type=gha,scope=runtime-${{ matrix.service }}
+          no-cache-filters: runtime
           cache-to: type=gha,mode=max,scope=runtime-${{ matrix.service }}
           provenance: mode=max
           sbom: true

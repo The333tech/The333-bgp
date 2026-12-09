@@ -98,14 +98,14 @@ test("structured readiness 503 preserves independent status and route failure", 
   await page.goto("/");
   const facts = page.getByLabel("Ключевые показатели дашборда");
   await expect(facts).toContainText("Backend: работает");
-  await expect(facts).toContainText("BGP: онлайн");
+  await expect(facts).toContainText("BGP: пиры: нет данных");
   await expect(facts).toContainText("RIB: синхронно");
   await expect(page.locator(".ops-status-card")).toContainText("Сбор маршрутов не выполнен.");
   await expect(page.locator(".ops-status-card")).not.toContainText("нет данных по sources.json");
   await expect(page.locator(".ops-status-card")).toContainText("свободно");
   await expect(page.locator(".sidebar-runtime-grid")).toContainText("требует внимания");
   await page.getByRole("button", { name: "Подключения", exact: true }).click();
-  await expect(page.locator(".compact-summary-grid")).toContainText("онлайн");
+  await expect(page.locator(".compact-summary-grid")).toContainText("пиры: нет данных");
   await expect(page.locator(".compact-summary-grid")).toContainText("42");
 });
 
@@ -114,7 +114,7 @@ test("one failed endpoint cannot hide successful data or turn unknown RIB green"
   await degradedFixture(context, state);
   await page.goto("/");
   const facts = page.getByLabel("Ключевые показатели дашборда");
-  await expect(facts).toContainText("BGP: онлайн");
+  await expect(facts).toContainText("BGP: пиры: нет данных");
   await expect(page.getByRole("alert")).toContainText("диагностика");
   await expect(page.locator(".ops-status-card")).toContainText("свободно");
   state.invalidReady = true;
@@ -130,7 +130,7 @@ test("one failed endpoint cannot hide successful data or turn unknown RIB green"
   state.historyStatus = 200;
   state.diagnosticsStatus = 200;
   await page.reload();
-  await expect(facts).toContainText("BGP: онлайн");
+  await expect(facts).toContainText("BGP: пиры: нет данных");
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
@@ -138,4 +138,30 @@ test("a 401 from an independent endpoint still requires login", async ({ page, c
   await degradedFixture(context, { readinessStatus: 503, diagnosticsStatus: 200, sourcesStatus: 401 });
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Вход в портал" })).toBeVisible();
+});
+
+test("peer sessions are distinct from daemon availability and do not change readiness", async ({ page, context }, testInfo) => {
+  await degradedFixture(context, { readinessStatus: 200, diagnosticsStatus: 200 });
+  let established = 2;
+  let available = true;
+  await context.route("**/backend/api/diagnostics", (route) => route.fulfill({ json: {
+    ok: true, gobgp_ready: true, gobgp_rib_count: 42,
+    bgp_sessions: { available, configured: 2, enabled: 2, established, disabled: 0, unknown: 0, checked_at: new Date().toISOString() },
+  } }));
+  await page.goto("/");
+  const facts = page.getByLabel("Ключевые показатели дашборда");
+  await expect(facts).toContainText("BGP: пиры: 2/2");
+  const bgp = page.locator(".sidebar-runtime-grid").getByText("пиры: 2/2", { exact: true });
+  await expect(bgp).toHaveClass("ok");
+  established = 1;
+  await page.reload();
+  await expect(facts).toContainText("BGP: пиры: 1/2");
+  await expect(page.locator(".ops-status-card")).toContainText("Пиры BGP");
+  await expect(page.locator(".dashboard")).not.toContainText("undefined");
+  await expect(page.locator(".sidebar-runtime-grid").getByText("пиры: 1/2", { exact: true })).toHaveClass("warn");
+  await page.screenshot({ path: testInfo.outputPath("bgp-sessions-desktop.png"), fullPage: true });
+  available = false;
+  await page.reload();
+  await expect(facts).toContainText("BGP: пиры: нет данных");
+  await expect(page.locator(".ops-status-card")).toContainText("GoBGP доступен");
 });

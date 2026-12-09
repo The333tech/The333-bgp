@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { bgpSessionView } from "../src/components/bgpStatusLogic.ts";
 import {
   countProviderWarnings, countServiceWarnings, countServiceErrors,
   providerDataStatus, providerDataTime, providerSelectionText,
@@ -7,6 +8,19 @@ import {
 } from "../src/components/serviceStatusLogic.ts";
 
 const old = "2026-10-01T10:00:00Z";
+test("GoBGP availability never substitutes for established peer sessions", () => {
+  const summary = { available: true, configured: 2, enabled: 2, established: 2, disabled: 0, unknown: 0, checked_at: "now" };
+  assert.equal(bgpSessionView(true, false, summary).healthy, true);
+  for (const sessions of [undefined, { ...summary, available: false }, { ...summary, established: 1 },
+    { ...summary, configured: 0, enabled: 0, established: 0 }, { ...summary, unknown: 1 },
+    { ...summary, established: 3 }, { ...summary, enabled: -1 }]) {
+    assert.equal(bgpSessionView(true, false, sessions).healthy, false);
+  }
+  assert.equal(bgpSessionView(true, true, summary).label, "пауза");
+  assert.equal(bgpSessionView(false, false, summary).healthy, false);
+  assert.equal(bgpSessionView(undefined, false, summary).healthy, false);
+  assert.equal(bgpSessionView(true, false, { ...summary, enabled: 0, established: 0, disabled: 2 }).label, "пиры отключены");
+});
 const recent = "2026-10-16T10:00:00Z";
 const remote = (changes = {}) => ({
   type: "geosite_plain", accepted: 5, warnings_count: 0,
@@ -101,6 +115,37 @@ test("a DNS timeout with usable grace is cached, not freshly checked", () => {
       stale_ips: ["8.8.8.8"], last_success_at: old, cache_oldest_at: old }] });
   assert.equal(providerDataStatus(provider).kind, "cached");
   assert.equal(providerDataTime(provider).oldest, old);
+});
+
+test("terminal negative DNS answers have a known check time without inventing success", () => {
+  for (const resolve_status of ["no_ipv4", "not_found"]) {
+    const negative = { domain: "empty.example", resolve_status, checked_at: recent,
+      last_success_at: null, cache_hit: false, resolve_errors: [], error: null };
+    const provider = remote({ type: "dns_domains", domain_stats: [
+      { domain: "valid.example", resolve_status: "resolved", last_success_at: recent }, negative,
+    ] });
+    assert.deepEqual(providerDataTime(provider), { oldest: recent, incomplete: false });
+    assert.equal(providerDataStatus(provider).kind, "checked");
+    assert.equal(serviceDataStatus(runtime(provider)).kind, "checked");
+    assert.equal(negative.last_success_at, null);
+    const empty = { ...provider, accepted: 0, domain_stats: [negative] };
+    assert.equal(providerDataStatus(empty).kind, "empty");
+    assert.equal(serviceDataStatus(runtime(empty)).kind, "empty");
+  }
+});
+
+test("negative DNS replies do not renew grace or hide missing and invalid dates", () => {
+  const negative = { resolve_status: "no_ipv4", checked_at: recent, last_success_at: old,
+    cache_hit: true, stale_ips: ["8.8.8.8"], cache_oldest_at: old };
+  assert.deepEqual(providerDataTime(remote({ domain_stats: [negative] })), { oldest: old, incomplete: false });
+  for (const checked_at of [undefined, "invalid"]) {
+    assert.equal(providerDataTime(remote({ domain_stats: [
+      { resolve_status: "no_ipv4", checked_at, last_success_at: null },
+    ] })).incomplete, true);
+  }
+  assert.equal(providerDataTime(remote({ domain_stats: [
+    { resolve_status: "timeout", checked_at: recent, last_success_at: null },
+  ] })).incomplete, true);
 });
 
 test("unknown source dates are not replaced by the calculation time", () => {

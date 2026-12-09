@@ -22,6 +22,7 @@ export type PublicationStatus = {
 };
 
 export type DiagnosticsResponse = {
+  bgp_sessions?: import("../components/bgpStatusLogic").BgpSessions;
   ok: boolean;
   app: string;
   time: string;
@@ -218,6 +219,7 @@ export type RouteLookupResponse = {
   addresses: Array<{
     address: string;
     probe_allowed?: boolean;
+    origins?: Array<{ kind: "source" | "service"; id: string; title: string }>;
     match_count: number;
     matches: Array<{ prefix: string; communities: string[]; in_gobgp_rib?: boolean | null }>;
   }>;

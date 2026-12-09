@@ -1,6 +1,6 @@
 {
   "name": "the333-portal",
-  "version": "0.94.3-beta",
+  "version": "0.95.0-beta",
   "private": true,
   "description": "The333 Portal UI for The333-BGP",
   "type": "module",
@@ -12,17 +12,17 @@
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {
-    "@tabler/icons-react": "3.47.0",
+    "@tabler/icons-react": "3.49.0",
     "motion": "12.43.0",
-    "react": "19.3.0",
-    "react-dom": "19.3.0"
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "playwright": "1.62.1",
+    "playwright": "1.64.1",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
-    "@vitejs/plugin-react": "6.1.1",
+    "@vitejs/plugin-react": "6.1.2",
     "typescript": "7.0.2",
-    "vite": "8.3.4"
+    "vite": "8.3.5"
   }
 }
