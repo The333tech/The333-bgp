@@ -341,6 +341,8 @@ class PublicationControlTests(unittest.TestCase):
             response = client.post("/api/product/update/job", headers=headers, json=release)
             self.assertEqual(response.status_code, 409)
             self.assertIn("Повторить остановку BGP", response.json()["detail"])
+            self.assertEqual(len(response.json()["failure"]["steps"]), 5)
+            self.assertIn("до ручного возобновления", response.json()["failure"]["note"])
             self.assertLessEqual(len(response.json()["detail"]), 500)
             inventory.side_effect = RuntimeError("offline")
             offline = client.post("/api/product/update/job", headers=headers, json=release)

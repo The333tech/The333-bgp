@@ -4,6 +4,26 @@ import { IconAlertCircle, IconRefresh, IconX } from "@tabler/icons-react";
 import { ApiError, apiFetch, AuthState, login } from "../api/client";
 import "./productUpdate.css";
 
+type UpdateFailure = {
+  code: string;
+  message: string;
+  action: string;
+  steps?: string[];
+  note?: string;
+};
+
+function preflightFailure(error: ApiError): UpdateFailure | undefined {
+  if (error.status !== 409) return;
+  try {
+    const failure = JSON.parse(error.body)?.failure;
+    if (failure?.code === "bgp_pause_unconfirmed" && typeof failure.message === "string" &&
+        typeof failure.action === "string" && Array.isArray(failure.steps) &&
+        failure.steps.every((step: unknown) => typeof step === "string") && typeof failure.note === "string") {
+      return failure;
+    }
+  } catch { /* Older servers and proxies may only supply an error message. */ }
+}
+
 type Operation = {
   request_id?: string;
   status: string;
@@ -14,7 +34,7 @@ type Operation = {
   updated_at?: string;
   finished_at?: string;
   duration_seconds?: number;
-  failure?: { code: string; message: string; action: string };
+  failure?: UpdateFailure;
   history?: { stage: string; time: string }[];
 };
 type UpdateStatus = { operation: Operation | null; current_version: string; ready: boolean; blocked: boolean };
@@ -178,10 +198,11 @@ export function useProductUpdate(auth: AuthState | null, onSession: (auth: AuthS
         store(pendingAtKey, null);
         pendingId.current = null;
         setPending(null);
-        setStatus({ operation: { request_id: id, status: "failed", stage: "preflight", version },
+        const failure = preflightFailure(error);
+        setStatus({ operation: { request_id: id, status: "failed", stage: "preflight", version, failure },
                     current_version: "", ready: false, blocked: false });
         setConnection("");
-        setFailureMessage(error.message);
+        setFailureMessage(failure ? "" : error.message);
       } else {
         setConnection("Ответ на запуск не получен. Проверяем состояние операции; повторный запрос не отправляем.");
       }
@@ -238,7 +259,13 @@ export function useProductUpdate(auth: AuthState | null, onSession: (auth: AuthS
       {failureMessage && <p className="action-status-box product-update-error" role="alert">{failureMessage}</p>}
       {!failureMessage && failed && operation?.failure && <div className="action-status-box product-update-error" role="alert">
         <p><strong>{operation.failure.message}</strong></p>
-        <p>{operation.failure.action}</p>
+        {operation.status !== "recovery_required" && operation.failure.steps?.length ? <>
+          <p>Как исправить:</p>
+          <ol className="product-update-steps">
+            {operation.failure.steps.map((step) => <li key={step}>{step}</li>)}
+          </ol>
+          {operation.failure.note && <p><strong>Важно:</strong> {operation.failure.note}</p>}
+        </> : <p>{operation.failure.action}</p>}
       </div>}
       {!failureMessage && failed && !operation?.failure && <p className="action-status-box product-update-error" role="alert">
         {operation?.stage === "writes_busy"

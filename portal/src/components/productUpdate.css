@@ -25,6 +25,8 @@
 }
 .product-update-error p { margin: 0; }
 .product-update-error p + p { margin-top: 8px; }
+.product-update-steps { margin: 6px 0 12px; padding-left: 1.5em; list-style: decimal; }
+.product-update-steps li + li { margin-top: 5px; }
 .product-update-dialog p { line-height: 1.5; }
 .product-update-dialog code { overflow-wrap: anywhere; }
 .product-update-stage { display: flex; align-items: center; gap: 10px; min-height: 52px; margin-top: 16px; }

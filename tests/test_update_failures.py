@@ -41,9 +41,14 @@ class UpdateFailureTests(unittest.TestCase):
         failure = public_failure(operation)
         self.assertIn("Повторить остановку BGP", failure["action"])
         self.assertIn("BGP: публикация остановлена", failure["action"])
-        self.assertIn("Возобновлять BGP не нужно", failure["action"])
+        self.assertEqual(len(failure["steps"]), 5)
+        self.assertIn("Повторно запусти обновление", failure["steps"][3])
+        self.assertIn("если она необходима", failure["steps"][4])
+        self.assertIn("до ручного возобновления", failure["note"])
         operation["status"] = "recovery_required"
         self.assertNotIn("Повторить остановку", public_failure(operation)["action"])
+        self.assertNotIn("steps", public_failure(operation))
+        self.assertNotIn("note", public_failure(operation))
 
     def test_every_known_failure_has_a_message_and_next_step(self):
         for code in FAILURES:

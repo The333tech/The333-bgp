@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 
 from app import dns_resolver
 from app.maintenance import ACTIVE_STATUSES, MaintenanceBusy, mutation_lease, read_state
-from app.update_failures import FAILURES, public_failure
+from app.update_failures import public_failure
 from app.update_storage import RESERVE as UPDATE_DISK_RESERVE, configured_floor, filesystem_reserve
 from app.route_policy import assess_route_change, normalize_exclusions, route_plan_sha256, subtract_exclusions
 from app.route_origins import RouteOrigins, capture_route_origins, captured_origins, lookup_origins, origin_collection, read_origins, record_origin
@@ -592,7 +592,7 @@ def read_product_version() -> str:
     except Exception:
         pass
 
-    return "0.95b"
+    return "0.95.1b"
 
 
 def product_version_weight(value: str) -> tuple[int, int, int, int]:
@@ -4265,7 +4265,9 @@ async def api_product_update_job(request: Request, _: str = Depends(require_auth
         if publication["mode"] != "publishing" and not publication["confirmed"]:
             if publication["peer_admin_state"] == "unknown":
                 raise HTTPException(status_code=409, detail="Не удалось проверить состояние пиров. Проверь доступность GoBGP в «Подключениях» и повтори обновление.")
-            raise HTTPException(status_code=409, detail=" ".join(FAILURES["bgp_pause_unconfirmed"]))
+            failure = public_failure({"status": "failed", "failure": {"code": "bgp_pause_unconfirmed"}})
+            return JSONResponse({"detail": f"{failure['message']} {failure['action']}", "failure": failure},
+                                status_code=409)
 
     disk = read_server_resources().get("disk", {})
     if not bool(disk.get("update_ready", False)):
