@@ -42,6 +42,60 @@ class PublicationControlTests(unittest.TestCase):
         self.assertEqual(first["resume_peers"], ["192.0.2.1", "2001:db8::10"])
         self.assertEqual(main.read_publication_control()["resume_peers"], first["resume_peers"])
 
+    def test_pause_waits_for_delayed_state_without_repeating_command(self):
+        peer = "192.0.2.1"
+        with (
+            patch.object(main, "gobgp_peer_inventory", side_effect=[{peer: 1}, {peer: 1}, {peer: 2}]),
+            patch.object(main, "run_cmd") as cli,
+            patch.object(main.time, "sleep") as sleep,
+        ):
+            result = main.pause_publication()
+        self.assertEqual(result["mode"], "paused")
+        self.assertEqual(result["resume_peers"], [peer])
+        cli.assert_called_once()
+        sleep.assert_called_once()
+
+    def test_startup_reconciles_late_pause_without_enabling_or_losing_peers(self):
+        peer = "192.0.2.1"
+        main.write_publication_control("unconfirmed", False, [peer])
+        with (
+            patch.object(main, "gobgp_peer_inventory", return_value={peer: 2, "192.0.2.2": 2}),
+            patch.object(main, "run_cmd") as cli,
+            patch.object(main, "apply_last_good") as restore,
+            patch.object(main, "gobgp_ready", return_value=True),
+            patch.object(main, "gobgp_rib_count", return_value=0),
+            patch.object(main, "read_lines", return_value=["8.8.8.8/32"]),
+        ):
+            self.assertEqual(main.build_readiness_payload()[1], 503)
+            asyncio.run(main.startup_update_once())
+            self.assertEqual(main.build_readiness_payload()[1], 200)
+            state = main.read_publication_control()
+            main.reassert_publication_pause()
+            self.assertEqual(main.read_publication_control(), state)
+        self.assertEqual(state["mode"], "paused")
+        self.assertEqual(state["resume_peers"], [peer])
+        cli.assert_not_called()
+        restore.assert_not_called()
+
+    def test_missing_peer_cannot_confirm_pause_or_clear_snapshot(self):
+        peer = "192.0.2.1"
+        with (
+            patch.object(main, "gobgp_peer_inventory", side_effect=[{peer: 1}, {}, {}, {}]),
+            patch.object(main, "run_cmd"),
+            patch.object(main.time, "sleep"),
+        ):
+            with self.assertRaises(RuntimeError):
+                main.pause_publication()
+        with patch.object(main, "gobgp_peer_inventory", return_value={}):
+            main.reassert_publication_pause()
+            state = main.read_publication_control()
+            self.assertEqual(state["mode"], "unconfirmed")
+            self.assertEqual(state["resume_peers"], [peer])
+            with self.assertRaises(RuntimeError):
+                main.pause_publication()
+            main.write_publication_control("paused", True, [peer])
+            self.assertFalse(main.publication_status()["confirmed"])
+
     def test_pause_failure_never_reports_confirmed(self):
         with patch.object(main, "gobgp_peer_inventory", return_value={"192.0.2.1": 1}), patch.object(
             main, "run_cmd", return_value=subprocess.CompletedProcess([], 1, "", "offline")
@@ -243,6 +297,35 @@ class PublicationControlTests(unittest.TestCase):
                 self.assertEqual(client.get("/api/routes/publication").json()["mode"], "paused")
         finally:
             client.close()
+
+    def test_update_requires_confirmed_pause_but_does_not_require_resume(self):
+        peer = "192.0.2.1"
+        release = {"version": "0.95b", "channel": "beta", "sha256": "a" * 64,
+                   "archive_url": "https://example.org/release.tar.gz"}
+        main.write_publication_control("unconfirmed", False, [peer])
+        client = TestClient(main.app)
+        self.addCleanup(client.close)
+        login = client.post("/auth/login", json={"password": "unit-test-password"})
+        headers = {"X-CSRF-Token": login.json()["csrf_token"]}
+        with (
+            patch.object(main, "PRODUCT_UPDATE_ENABLED", True),
+            patch.object(main, "load_update_manifest", return_value={"versions": [release]}),
+            patch.object(main, "read_product_version", return_value="0.94.3b"),
+            patch.object(main, "read_server_resources", return_value={"disk": {"update_ready": True}}),
+            patch.object(main, "create_job", return_value=({"id": "test"}, True)) as create,
+            patch.object(main, "gobgp_peer_inventory", return_value={peer: 2}) as inventory,
+        ):
+            response = client.post("/api/product/update/job", headers=headers, json=release)
+            self.assertEqual(response.status_code, 409)
+            self.assertIn("Повторить остановку BGP", response.json()["detail"])
+            main.reassert_publication_pause()
+            inventory.return_value = {peer: 1}
+            self.assertEqual(client.post("/api/product/update/job", headers=headers, json=release).status_code, 409)
+            create.assert_not_called()
+            inventory.return_value = {peer: 2}
+            self.assertEqual(client.post("/api/product/update/job", headers=headers, json=release).status_code, 200)
+            create.assert_called_once()
+            self.assertEqual(main.read_publication_control()["mode"], "paused")
 
 
 if __name__ == "__main__":

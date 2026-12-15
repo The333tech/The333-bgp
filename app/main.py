@@ -1329,6 +1329,17 @@ def gobgp_session_summary() -> dict[str, Any]:
         return summary
 
 
+def wait_for_peer_states(expected: dict[str, int]) -> None:
+    # GoBGP can acknowledge a command before the inventory reflects it.
+    # Only re-read the state; never resend an enable/disable command here.
+    for delay in (0, 0.25, 0.75):
+        if delay:
+            time.sleep(delay)
+        if gobgp_peer_inventory() == expected:
+            return
+    raise RuntimeError("GoBGP did not confirm the expected peer states")
+
+
 def ensure_gobgp_peers_disabled(inventory: dict[str, int] | None = None) -> None:
     peers = gobgp_peer_inventory() if inventory is None else inventory
     pending = [address for address, admin in peers.items() if admin != 2]
@@ -1341,8 +1352,7 @@ def ensure_gobgp_peers_disabled(inventory: dict[str, int] | None = None) -> None
             run_cmd(gobgp_cli_args(["neighbor", address, "disable"]), timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             continue
-    if any(admin != 2 for admin in gobgp_peer_inventory().values()):
-        raise RuntimeError("GoBGP did not confirm that all peers are disabled")
+    wait_for_peer_states(dict.fromkeys(peers, 2))
 
 
 def reassert_publication_pause() -> None:
@@ -1352,7 +1362,14 @@ def reassert_publication_pause() -> None:
                 and "resume_peers" not in state):
             pause_publication()
         elif state["mode"] != "publishing":
-            ensure_gobgp_peers_disabled()
+            inventory = gobgp_peer_inventory()
+            ensure_gobgp_peers_disabled(inventory)
+            # A late confirmation must keep the original resume set. Never
+            # reconstruct it from peers already disabled by the first attempt.
+            if state["mode"] in {"pausing", "unconfirmed"} and state.get("updated_at"):
+                saved = publication_resume_peers(state, inventory)
+                if saved is not None and set(saved).issubset(inventory):
+                    write_publication_control("paused", True, saved)
 
 
 def publication_resume_peers(state: dict[str, Any], inventory: dict[str, int]) -> list[str] | None:
@@ -1383,6 +1400,8 @@ def pause_publication() -> dict[str, Any]:
                 resume_peers = saved
             write_publication_control("pausing", False, resume_peers)
             ensure_gobgp_peers_disabled(inventory)
+            if not set(resume_peers).issubset(inventory):
+                raise RuntimeError("GoBGP peer inventory changed during the pause")
         except Exception:
             write_publication_control("unconfirmed", False, resume_peers if resume_peers is not None else previous.get("resume_peers"))
             raise
@@ -1414,10 +1433,8 @@ def resume_publication() -> dict[str, Any]:
                 result = run_cmd(gobgp_cli_args(["neighbor", address, "enable"]), timeout=5)
                 if result.returncode != 0:
                     raise RuntimeError("GoBGP peer enable failed")
-            current = gobgp_peer_inventory()
             expected = {address: 1 if address in resume_peers else 2 for address in inventory}
-            if current != expected:
-                raise RuntimeError("GoBGP did not confirm the expected peer states")
+            wait_for_peer_states(expected)
             return write_publication_control("publishing", True)
         except Exception:
             try:
@@ -1430,16 +1447,20 @@ def resume_publication() -> dict[str, Any]:
 
 def publication_status() -> dict[str, Any]:
     state = read_publication_control()
+    confirmed = False
     try:
         inventory = gobgp_peer_inventory()
         states = set(inventory.values())
         peer_state = "down" if states <= {2} else "up" if 1 in states else "unknown"
+        if state["mode"] == "paused" and peer_state == "down":
+            saved = publication_resume_peers(state, inventory)
+            confirmed = saved is not None and set(saved).issubset(inventory)
     except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError, KeyError, TypeError):
         inventory = None
         peer_state = "unknown"
     return {
         "mode": state["mode"],
-        "confirmed": state["mode"] == "paused" and peer_state == "down",
+        "confirmed": confirmed,
         "peer_admin_state": peer_state,
         "peer_address": PEER_ADDRESS,
         "peer_count": len(inventory) if inventory is not None else None,
@@ -4237,6 +4258,13 @@ async def api_product_update_job(request: Request, _: str = Depends(require_auth
         raise HTTPException(status_code=409, detail="Релиз ещё не имеет проверяемого архива SHA-256.")
     version = requested_version
 
+    if publication_is_paused() and not (await asyncio.to_thread(publication_status))["confirmed"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Пауза BGP не подтверждена. Проверьте пиры и нажмите «Повторить остановку BGP». "
+                   "После подтверждения паузы повторите обновление. Возобновлять публикацию не нужно.",
+        )
+
     disk = read_server_resources().get("disk", {})
     if not bool(disk.get("update_ready", False)):
         free_mb = int(disk.get("free_bytes", 0) or 0) // (1024 * 1024)
@@ -5224,7 +5252,7 @@ def build_readiness_payload() -> tuple[dict[str, Any], int]:
     if not paused and not unconfigured and not status_ok:
         errors.append("last status is not ok")
 
-    if paused and (publication["mode"] != "paused" or publication["peer_admin_state"] != "down"):
+    if paused and not publication["confirmed"]:
         errors.append("publication pause is not confirmed by GoBGP")
 
     try:

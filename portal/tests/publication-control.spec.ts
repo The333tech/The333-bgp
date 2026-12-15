@@ -68,3 +68,26 @@ test("unconfirmed pause can be retried without offering resume", async ({ page, 
   await page.getByRole("dialog").getByRole("button", { name: "Остановить BGP" }).click();
   await expect(page.getByRole("button", { name: "BGP: публикация остановлена" })).toBeVisible();
 });
+
+test("a late pause confirmation closes the retry dialog without enabling peers", async ({ page, context }) => {
+  let confirmed = false;
+  const posts: string[] = [];
+  await page.clock.install();
+  await context.route("**/backend/**", async (route) => {
+    const path = new URL(route.request().url()).pathname.replace("/backend", "");
+    if (path === "/auth/session") return route.fulfill({ json: { csrf_token: "test", expires_at: "2099-01-01T00:00:00Z" } });
+    if (path === "/api/routes/publication") return route.fulfill({ json: {
+      mode: confirmed ? "paused" : "unconfirmed", confirmed, peer_admin_state: "down", peer_address: "192.0.2.1",
+    } });
+    if (path.startsWith("/api/routes/publication/")) posts.push(path);
+    return route.fulfill({ status: 503, body: "Not ready" });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Повторить остановку BGP" }).click();
+  await expect(page.getByRole("dialog")).toContainText("Повторить остановку BGP?");
+  confirmed = true;
+  await page.clock.fastForward(16_000);
+  await expect(page.getByRole("button", { name: "BGP: публикация остановлена" })).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(posts).toEqual([]);
+});
