@@ -263,6 +263,38 @@ class InstallerUpgradeFlowTests(unittest.TestCase):
                 self.assertEqual("--action repair" in result.stdout, action == "repair")
         self.assertEqual((self.project / "data/state.json").read_text(), '{"keep": true}\n')
 
+    def test_readiness_only_reports_an_explicit_pause_failure_on_the_last_probe(self) -> None:
+        script = textwrap.dedent(r"""
+            export THE333_UPDATE_TEST_HARNESS=true
+            source "$1"
+            HOST_UPDATER_TOKEN=test-token
+            curl() {
+                if [[ "$1" == "-kfsS" || "$1" == "-fsS" ]]; then return 0; fi
+                [[ "$2" == "-o" ]] || return 1
+                printf '%s' "$body" > "$3"
+                printf '%s' "$http"
+            }
+            http=503
+            body='{"ready":false,"failure_code":"bgp_pause_unconfirmed"}'
+            if runtime_is_ready; then exit 10; fi
+            [[ "$RUNTIME_READINESS_FAILURE" == bgp_pause_unconfirmed ]]
+            http=200
+            if runtime_is_ready; then exit 11; fi
+            [[ "$RUNTIME_READINESS_FAILURE" == runtime_readiness ]]
+            http=503
+            for body in 'not json' '{"ready":false}' '{"ready":true}' '{"ready":false,"failure_code":"secret"}'; do
+                if runtime_is_ready; then exit 12; fi
+                [[ "$RUNTIME_READINESS_FAILURE" == runtime_readiness ]]
+            done
+            http=200
+            body='{"ready":true}'
+            runtime_is_ready
+        """)
+        result = subprocess.run(["bash", "-c", script, "bash", str(self._patched_update_controller())],
+                                cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("secret", result.stdout + result.stderr)
+
     def test_update_controller_reports_manifest_download_failure_without_python_traceback(self) -> None:
         environment = self._environment_with_failing_curl()
         environment["THE333_PROJECT_DIR"] = str(self.root / "empty-project")

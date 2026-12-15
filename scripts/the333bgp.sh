@@ -524,18 +524,20 @@ runtime_host() {
 runtime_is_ready() {
   need_cmd curl
   need_cmd python3
-  local host tmp status rc
+  local host tmp status result
+  # Only the last probe can explain a timeout. Do not retain a transient error.
+  RUNTIME_READINESS_FAILURE=runtime_readiness
   host="$(runtime_host)"
-  tmp="$(mktemp)"
   [[ -n "${HOST_UPDATER_TOKEN:-}" ]] || return 1
+  tmp="$(mktemp)"
   status="$(curl -sS -o "${tmp}" -w '%{http_code}' \
     -H "x-the333-updater-token: ${HOST_UPDATER_TOKEN}" \
     "http://${host}:8088/internal/ready" 2>/dev/null || true)"
-  if [[ "${status}" != "200" ]]; then
+  if [[ "${status}" != "200" && "${status}" != "503" ]]; then
     rm -f "${tmp}"
     return 1
   fi
-  python3 - "${tmp}" >/dev/null 2>&1 <<'PY'
+  result="$(python3 - "${tmp}" "${status}" 2>/dev/null <<'PY'
 import json
 import sys
 
@@ -545,11 +547,17 @@ try:
 except Exception:
     raise SystemExit(1)
 
-raise SystemExit(0 if data.get("ready") is True else 1)
+if sys.argv[2] == "200" and data.get("ready") is True:
+    print("ready")
+elif sys.argv[2] == "503" and data.get("ready") is False and data.get("failure_code") == "bgp_pause_unconfirmed":
+    print("bgp_pause_unconfirmed")
 PY
-  rc=$?
+  )" || result=""
   rm -f "${tmp}"
-  [[ "${rc}" == "0" ]] || return 1
+  if [[ "${result}" == "bgp_pause_unconfirmed" ]]; then
+    RUNTIME_READINESS_FAILURE=bgp_pause_unconfirmed
+  fi
+  [[ "${result}" == "ready" ]] || return 1
   case "${PORTAL_TLS_ENABLED:-false}" in
     1|true|TRUE|yes|YES|on|ON)
       curl -kfsS -o /dev/null "https://${host}:8090/" 2>/dev/null
@@ -1602,6 +1610,7 @@ update_project() {
   failed_stage=""
 
   operation_stage activating
+  RUNTIME_READINESS_FAILURE=runtime_readiness
   if copy_release_files "${release_dir}"; then
     if migrate_release_env; then
       if build_and_restart strict; then
@@ -1609,7 +1618,7 @@ update_project() {
       else
         update_rc=$?
         failed_stage="runtime build or readiness check"
-        operation_failure runtime_readiness
+        operation_failure "${RUNTIME_READINESS_FAILURE}"
       fi
     else
       update_rc=$?

@@ -1,5 +1,18 @@
 import { test, expect, BrowserContext, Page } from "playwright/test";
 
+const pauseFailure = {
+  code: "bgp_pause_unconfirmed", message: "Не удалось подтвердить остановку всех BGP-пиров.",
+  steps: [
+    "Закрой окно обновления.",
+    "Нажми «Повторить остановку BGP» и подтверди действие.",
+    "Дождись статуса «BGP: публикация остановлена».",
+    "Повторно запусти обновление.",
+    "После успешного обновления возобнови публикацию BGP, если она необходима.",
+  ],
+  note: "После обновления BGP останется на паузе до ручного возобновления.",
+  action: "Проверь паузу BGP.",
+};
+
 async function fixture(context: BrowserContext) {
   const session = { csrf_token: "test", expires_at: "2099-01-01T00:00:00Z" };
   const server = { operation: null as any, posts: 0, offline: false, expired: false, ready: false, reject: false,
@@ -203,6 +216,37 @@ test("a second tab follows the same operation, then shows rollback", async ({ pa
   server.operation = { ...server.operation, status: "rolled_back", stage: "rolled_back" };
   await expect(other.getByRole("dialog")).toContainText("Предыдущая версия восстановлена");
   await expect(other.getByRole("button", { name: "Закрыть", exact: true })).toBeEnabled();
+  expect(server.posts).toBe(1);
+});
+
+test("pause preflight provides five ordered steps and a manual resume notice", async ({ page, context }, testInfo) => {
+  await fixture(context);
+  await page.route("**/backend/api/product/update/job", (route) =>
+    route.fulfill({ status: 409, json: { detail: pauseFailure.action, failure: pauseFailure } }));
+  await start(page);
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("alert").getByRole("listitem")).toHaveText(pauseFailure.steps);
+  await expect(dialog.getByRole("alert")).toContainText(pauseFailure.note);
+  await dialog.screenshot({ path: testInfo.outputPath("pause-guidance.png") });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await expect.poll(() => dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await dialog.getByRole("button", { name: "Закрыть" }).click();
+  await expect(dialog).toHaveCount(0);
+});
+
+test("rollback shows the BGP pause instructions without retrying the update", async ({ page, context }) => {
+  const server = await fixture(context);
+  await start(page);
+  await expect.poll(() => server.posts).toBe(1);
+  server.operation = { ...server.operation, status: "rolled_back", stage: "rolled_back",
+    failure: pauseFailure };
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Предыдущая версия восстановлена", { timeout: 10000 });
+  await expect(dialog.getByRole("alert")).toContainText("Повторить остановку BGP");
+  await expect(dialog.getByRole("alert").getByRole("listitem")).toHaveText(pauseFailure.steps);
+  await expect(dialog.getByRole("alert")).toContainText(pauseFailure.note);
+  await dialog.getByRole("button", { name: "Закрыть" }).click();
+  await expect(dialog).toHaveCount(0);
   expect(server.posts).toBe(1);
 });
 

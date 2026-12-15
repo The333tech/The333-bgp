@@ -5,6 +5,16 @@ from pathlib import Path
 from app.maintenance import read_state, write_state
 
 
+BGP_PAUSE_STEPS = [
+    "Закрой окно обновления.",
+    "Нажми «Повторить остановку BGP» и подтверди действие.",
+    "Дождись статуса «BGP: публикация остановлена».",
+    "Повторно запусти обновление.",
+    "После успешного обновления возобнови публикацию BGP, если она необходима.",
+]
+BGP_PAUSE_NOTE = "После обновления BGP останется на паузе до ручного возобновления."
+
+
 FAILURES = {
     "disk_space": (
         "Недостаточно свободного места для безопасного обновления.",
@@ -41,6 +51,10 @@ FAILURES = {
     "runtime_readiness": (
         "Сервисы новой версии не прошли проверку запуска и готовности.",
         "Проверь результат восстановления предыдущей версии и журнал операции перед новой попыткой.",
+    ),
+    "bgp_pause_unconfirmed": (
+        "Не удалось подтвердить остановку всех BGP-пиров.",
+        " ".join(BGP_PAUSE_STEPS) + " Важно: " + BGP_PAUSE_NOTE,
     ),
     "update_timeout": (
         "Превышено допустимое время обновления.",
@@ -88,4 +102,7 @@ def public_failure(operation: dict) -> dict | None:
         action = f"Освободи ещё не менее {missing} МБ. Сохрани рабочие данные и резервные копии. Затем повтори обновление."
     if operation.get("status") == "recovery_required":
         action = "Не запускай обновление повторно. Проверь VM и журнал операции; изменения заблокированы до проверки состояния сервисов."
+    elif failure["code"] == "bgp_pause_unconfirmed":
+        return {"code": failure["code"], "message": message, "action": action,
+                "steps": BGP_PAUSE_STEPS, "note": BGP_PAUSE_NOTE}
     return {"code": failure["code"], "message": message, "action": action}
