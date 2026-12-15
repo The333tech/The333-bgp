@@ -206,6 +206,22 @@ test("a second tab follows the same operation, then shows rollback", async ({ pa
   expect(server.posts).toBe(1);
 });
 
+test("rollback shows the BGP pause instructions without retrying the update", async ({ page, context }) => {
+  const server = await fixture(context);
+  await start(page);
+  await expect.poll(() => server.posts).toBe(1);
+  server.operation = { ...server.operation, status: "rolled_back", stage: "rolled_back",
+    failure: { code: "bgp_pause_unconfirmed", message: "Пауза BGP не подтверждена.",
+      action: "Нажми «Повторить остановку BGP», затем «Остановить BGP». Возобновлять BGP не нужно." } };
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Предыдущая версия восстановлена", { timeout: 10000 });
+  await expect(dialog.getByRole("alert")).toContainText("Повторить остановку BGP");
+  await expect(dialog.getByRole("alert")).toContainText("Возобновлять BGP не нужно");
+  await dialog.getByRole("button", { name: "Закрыть" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(server.posts).toBe(1);
+});
+
 test("preflight rejection remains readable instead of disappearing at the next poll", async ({ page, context }) => {
   const server = await fixture(context);
   server.reject = true;

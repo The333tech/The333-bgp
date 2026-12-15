@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 
 from app import dns_resolver
 from app.maintenance import ACTIVE_STATUSES, MaintenanceBusy, mutation_lease, read_state
-from app.update_failures import public_failure
+from app.update_failures import FAILURES, public_failure
 from app.update_storage import RESERVE as UPDATE_DISK_RESERVE, configured_floor, filesystem_reserve
 from app.route_policy import assess_route_change, normalize_exclusions, route_plan_sha256, subtract_exclusions
 from app.route_origins import RouteOrigins, capture_route_origins, captured_origins, lookup_origins, origin_collection, read_origins, record_origin
@@ -4258,12 +4258,14 @@ async def api_product_update_job(request: Request, _: str = Depends(require_auth
         raise HTTPException(status_code=409, detail="Релиз ещё не имеет проверяемого архива SHA-256.")
     version = requested_version
 
-    if publication_is_paused() and not (await asyncio.to_thread(publication_status))["confirmed"]:
-        raise HTTPException(
-            status_code=409,
-            detail="Пауза BGP не подтверждена. Проверьте пиры и нажмите «Повторить остановку BGP». "
-                   "После подтверждения паузы повторите обновление. Возобновлять публикацию не нужно.",
-        )
+    if publication_is_paused():
+        publication = await asyncio.to_thread(publication_status)
+        if publication["mode"] in {"pausing", "resuming"}:
+            raise HTTPException(status_code=409, detail="Состояние BGP меняется. Дождись завершения операции и повтори обновление.")
+        if publication["mode"] != "publishing" and not publication["confirmed"]:
+            if publication["peer_admin_state"] == "unknown":
+                raise HTTPException(status_code=409, detail="Не удалось проверить состояние пиров. Проверь доступность GoBGP в «Подключениях» и повтори обновление.")
+            raise HTTPException(status_code=409, detail=" ".join(FAILURES["bgp_pause_unconfirmed"]))
 
     disk = read_server_resources().get("disk", {})
     if not bool(disk.get("update_ready", False)):
@@ -5252,7 +5254,8 @@ def build_readiness_payload() -> tuple[dict[str, Any], int]:
     if not paused and not unconfigured and not status_ok:
         errors.append("last status is not ok")
 
-    if paused and not publication["confirmed"]:
+    pause_unconfirmed = paused and not publication["confirmed"]
+    if pause_unconfirmed:
         errors.append("publication pause is not confirmed by GoBGP")
 
     try:
@@ -5280,6 +5283,10 @@ def build_readiness_payload() -> tuple[dict[str, Any], int]:
         "time": now_iso(),
     }
 
+    # Only give pause-specific advice for an isolated, observable pause failure.
+    if (pause_unconfirmed and len(errors) == 1 and publication["mode"] in {"paused", "unconfirmed"}
+            and publication["peer_admin_state"] in {"up", "down"}):
+        payload["failure_code"] = "bgp_pause_unconfirmed"
     return payload, 200 if is_ready else 503
 
 

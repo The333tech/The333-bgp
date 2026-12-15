@@ -66,9 +66,13 @@ class PublicationControlTests(unittest.TestCase):
             patch.object(main, "gobgp_rib_count", return_value=0),
             patch.object(main, "read_lines", return_value=["8.8.8.8/32"]),
         ):
-            self.assertEqual(main.build_readiness_payload()[1], 503)
+            not_ready, code = main.build_readiness_payload()
+            self.assertEqual(code, 503)
+            self.assertEqual(not_ready["failure_code"], "bgp_pause_unconfirmed")
             asyncio.run(main.startup_update_once())
-            self.assertEqual(main.build_readiness_payload()[1], 200)
+            ready, code = main.build_readiness_payload()
+            self.assertEqual(code, 200)
+            self.assertNotIn("failure_code", ready)
             state = main.read_publication_control()
             main.reassert_publication_pause()
             self.assertEqual(main.read_publication_control(), state)
@@ -281,6 +285,25 @@ class PublicationControlTests(unittest.TestCase):
             payload, status = main.build_readiness_payload()
         self.assertEqual(status, 503)
         self.assertFalse(payload["publication"]["confirmed"])
+        self.assertEqual(payload["failure_code"], "bgp_pause_unconfirmed")
+
+    def test_unavailable_peers_and_other_readiness_errors_do_not_suggest_stopping_bgp(self):
+        main.write_publication_control("unconfirmed", False, ["192.0.2.1"])
+        with (
+            patch.object(main, "read_lines", return_value=[]),
+            patch.object(main, "gobgp_ready", return_value=True) as ready,
+            patch.object(main, "gobgp_rib_count", return_value=0),
+            patch.object(main, "gobgp_peer_inventory", side_effect=RuntimeError("unavailable")) as peers,
+        ):
+            payload, code = main.build_readiness_payload()
+            self.assertEqual(code, 503)
+            self.assertNotIn("failure_code", payload)
+            peers.side_effect = None
+            peers.return_value = {"192.0.2.1": 2}
+            ready.return_value = False
+            payload, code = main.build_readiness_payload()
+            self.assertEqual(code, 503)
+            self.assertNotIn("failure_code", payload)
 
     def test_api_requires_login_and_csrf_and_reports_actual_status(self):
         client = TestClient(main.app)
@@ -318,6 +341,12 @@ class PublicationControlTests(unittest.TestCase):
             response = client.post("/api/product/update/job", headers=headers, json=release)
             self.assertEqual(response.status_code, 409)
             self.assertIn("Повторить остановку BGP", response.json()["detail"])
+            self.assertLessEqual(len(response.json()["detail"]), 500)
+            inventory.side_effect = RuntimeError("offline")
+            offline = client.post("/api/product/update/job", headers=headers, json=release)
+            self.assertEqual(offline.status_code, 409)
+            self.assertNotIn("Повторить остановку", offline.json()["detail"])
+            inventory.side_effect = None
             main.reassert_publication_pause()
             inventory.return_value = {peer: 1}
             self.assertEqual(client.post("/api/product/update/job", headers=headers, json=release).status_code, 409)

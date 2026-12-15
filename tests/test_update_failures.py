@@ -36,6 +36,15 @@ class UpdateFailureTests(unittest.TestCase):
         }})
         self.assertIn("425 МБ", fractional["action"])
 
+    def test_pause_guidance_survives_rollback_but_never_overrides_recovery_lock(self):
+        operation = {"status": "rolled_back", "failure": {"code": "bgp_pause_unconfirmed"}}
+        failure = public_failure(operation)
+        self.assertIn("Повторить остановку BGP", failure["action"])
+        self.assertIn("BGP: публикация остановлена", failure["action"])
+        self.assertIn("Возобновлять BGP не нужно", failure["action"])
+        operation["status"] = "recovery_required"
+        self.assertNotIn("Повторить остановку", public_failure(operation)["action"])
+
     def test_every_known_failure_has_a_message_and_next_step(self):
         for code in FAILURES:
             with self.subTest(code=code):
