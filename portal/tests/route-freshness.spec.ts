@@ -93,6 +93,30 @@ async function degradedFixture(context: BrowserContext, state: {
   });
 }
 
+test("source preview distinguishes blocked, cached and fresh lists", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 200, diagnosticsStatus: 200 });
+  await context.route("**/backend/api/sources", (route) => route.fulfill({ json: {
+    ok: true, sources: [{ name: "feed", type: "url", enabled: false, url: "https://source.example/list" }],
+  } }));
+  let state = "failed";
+  await context.route("**/backend/api/sources/preview/feed", (route) => route.fulfill({ json: {
+    ok: state !== "failed", source: { name: "feed", enabled: false },
+    stat: { stale: state === "cached" },
+    safety: { ok: state !== "failed", warnings: state === "fresh" ? [] : [state === "cached" ? "Возраст: 12 мин." : "Сбой DNS"] },
+  } }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Источники маршрутов", exact: true }).click();
+  const modal = page.getByRole("dialog", { name: "Предпросмотр feed" });
+  for (const [mode, label] of [["failed", "сбор не завершён"], ["cached", "из кэша"], ["fresh", "можно добавить"]]) {
+    state = mode;
+    await page.locator(".source-preview-button").click();
+    await expect(modal.locator(".pill")).toHaveText(label);
+    await expect(modal.getByRole("button", { name: "Включить и применить" })).toBeEnabled({ enabled: mode !== "failed" });
+    if (mode !== "fresh") await expect(modal).toContainText(mode === "failed" ? "Сбой DNS" : "Возраст: 12 мин.");
+    await modal.locator(".timezone-actions .ghost-button").click();
+  }
+});
+
 test("structured readiness 503 preserves independent status and route failure", async ({ page, context }) => {
   await degradedFixture(context, { readinessStatus: 503, diagnosticsStatus: 200 });
   await page.goto("/");

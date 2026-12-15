@@ -120,6 +120,21 @@ class PublicRouteErrorTests(unittest.IsolatedAsyncioTestCase):
             if isinstance(error, main.RoutePolicyReviewRequired):
                 self.assertEqual(result["error"], error.public_message)
 
+    async def test_incomplete_route_source_returns_actionable_conflict(self) -> None:
+        for reason in ("manual_dns_incomplete", "invalid_source"):
+            error = main.RoutePolicyReviewRequired(reason)
+            with (
+                self.subTest(reason=reason),
+                patch.object(main, "update_now", side_effect=error),
+                patch.object(main, "save_status"),
+                patch.object(main, "append_update_history"),
+                patch.object(main, "log_exception"),
+            ):
+                response = await main.update(SimpleNamespace(json=AsyncMock(return_value={})), "test")
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(json.loads(response.body)["detail"], error.public_message)
+                self.assertLessEqual(len(error.public_message), 500)
+
     async def test_background_update_preserves_review_hint_but_hides_exception_details(self) -> None:
         for error in (RuntimeError("private-diagnostic-sentinel"),
                       main.RoutePolicyReviewRequired("private-diagnostic-sentinel"),

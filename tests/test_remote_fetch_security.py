@@ -1,4 +1,5 @@
 import os
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -185,6 +186,100 @@ class RemoteFetchTests(unittest.TestCase):
         self.assertFalse(fresh_meta["cache_hit"])
         self.assertTrue(cached_meta["cache_hit"])
         self.assertTrue(cached_meta["stale"])
+
+    def serve(self, *bodies):
+        responses = iter(bodies)
+
+        def handler(request):
+            body = next(responses)
+            if body is None:
+                raise httpx.ConnectError("offline", request=request)
+            return response_with_peer(200, content=body, headers={"content-type": "text/plain"})
+
+        self.enterContext(patch.object(main, "REMOTE_FETCH_CACHE_DIR", self.cache_dir))
+        self.enterContext(patch.object(main.socket, "getaddrinfo", side_effect=self.public_dns))
+        self.enterContext(patch.object(main.httpx, "Client", side_effect=self.client_factory(handler)))
+        return {"name": "feed", "enabled": True, "type": "url", "url": "https://source.example/list"}
+
+    def test_invalid_list_preserves_validated_cache_without_refreshing_it(self):
+        invalid = [b"", b"# no routes", b"10.0.0.0/8", b"<html>8.8.8.8</html>",
+                   b"<!DOCTYPE html>\n8.8.8.8\n", b"Error: client IP 8.8.8.8", None]
+        source = self.serve(b"# header\n1.1.1.0/24 # comment\nIP-CIDR,9.9.9.9/32,no-resolve\n",
+                            *invalid, b"8.8.4.4")
+        original, initial = main.collect_one_source(source)
+        self.assertEqual(set(map(str, original)), {"1.1.1.0/24", "9.9.9.9/32"})
+        paths = main.remote_fetch_cache_paths(source["url"])
+        before = [p.read_bytes() for p in paths]
+        for body in invalid:
+            with self.subTest(body=body):
+                result, stat = main.collect_one_source(source)
+                self.assertEqual(result, original)
+                self.assertTrue(stat["cache_hit"] and stat["stale"])
+                self.assertEqual(stat["provenance"]["fetched_at"], initial["provenance"]["fetched_at"])
+                self.assertEqual([p.read_bytes() for p in paths], before)
+        result, stat = main.collect_one_source(source)
+        self.assertFalse(stat["cache_hit"])
+        self.assertEqual(list(map(str, result)), ["8.8.4.4/32"])
+
+    def test_unusable_list_no_cache_or_expired_cache_blocks_collection(self):
+        html = b"<div>8.8.4.4</div>"
+        source = self.serve(html, b"8.8.8.8", html)
+        for expired in (False, True):
+            if expired:
+                main.collect_one_source(source)
+            seconds = main.REMOTE_FETCH_CACHE_GRACE_SECONDS + 1 if expired else 0
+            with patch.object(main.time, "time", return_value=time.time() + seconds):
+                prefixes, meta = main.collect_static_prefixes_from_sources([source])
+            self.assertFalse(prefixes)
+            self.assertTrue(meta["source_stats"][0]["error"])
+            with self.assertRaisesRegex(main.RoutePolicyReviewRequired, "IPv4"):
+                main.validate_route_collection_health(meta, {})
+
+    def test_legacy_html_cache_with_matching_hash_is_not_a_route_list(self):
+        source = self.serve(None)
+        body = b"<p>8.8.8.8</p>"
+        main.write_remote_fetch_cache(source["url"], body, {
+            "requested_url": source["url"], "sha256": main.hashlib.sha256(body).hexdigest(),
+            "fetched_at": main.now_iso(), "bytes": len(body),
+        })
+        prefixes, stat = main.collect_one_source(source)
+        self.assertFalse(prefixes)
+        self.assertTrue(stat["error"])
+
+    def test_preview_does_not_replace_cache_and_reports_fallback(self):
+        source = self.serve(b"1.1.1.1", b"8.8.8.8", b"<b>9.9.9.9</b>", None)
+        main.collect_one_source(source)
+        with patch.object(main, "read_sources_config", return_value=[source]), patch.object(main, "read_lines", return_value=[]):
+            preview = main.preview_source_by_name("feed")
+            self.assertEqual(preview["summary"]["first_20"], ["8.8.8.8/32"])
+            fallback = main.preview_source_by_name("feed")
+            self.assertTrue(fallback["stat"]["cache_hit"])
+            self.assertTrue(fallback["safety"]["warnings"])
+        routes, _ = main.collect_one_source(source)
+        self.assertEqual(list(map(str, routes)), ["1.1.1.1/32"])
+
+    def test_invalid_module_data_cannot_replace_valid_records(self):
+        source = self.serve(b"include:child", b"<body>\nwrong.example\n</body>",
+                            b"8.8.8.0/24", b"<div>\n1.1.1.1\n</div>",
+                            b'{"prefixes":[{"ipv4Prefix":"9.9.9.9/32"}]}', b'{"prefixes":[]}')
+        for read in (main.read_geosite_plain_text, main.read_geoip_plain_text):
+            original, meta = read(source)
+            self.assertFalse(meta["error"])
+            restored, status = read(source)
+            self.assertTrue(status["provenance"]["stale"])
+            self.assertEqual(restored, original)
+        original, _ = main.collect_ipranges_json_provider(source)
+        restored, stat = main.collect_ipranges_json_provider(source)
+        self.assertTrue(original)
+        self.assertEqual(restored, original)
+        self.assertTrue(stat["source"]["provenance"]["stale"])
+
+    def test_json_is_decoded_before_cache_replacement(self):
+        source = self.serve(b'{"ok":true}', b'{"ok":', None)
+        for stale in (False, True, True):
+            data, metadata = main.fetch_remote_json(source["url"])
+            self.assertEqual(data, {"ok": True})
+            self.assertEqual(metadata["stale"], stale)
 
     def test_corrupted_cache_is_not_used(self) -> None:
         url = "https://source.example/list.txt"

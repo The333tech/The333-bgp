@@ -18,13 +18,13 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import AsyncIterator, Coroutine, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urljoin, urlparse
 
 import httpx2 as httpx
@@ -200,11 +200,14 @@ PUBLIC_OPERATION_ERROR = "Операция не выполнена. Подроб
 
 
 class RoutePolicyReviewRequired(RuntimeError):
+    SOURCE_FAILURES = {"manual_dns_incomplete", "invalid_source"}
     MESSAGES = {
         "stale_preview": "Маршруты или настройки изменились; повторите предпросмотр.",
         "changed_after_backup": "Маршруты изменились после резервирования; повторите предпросмотр.",
         "exclusions_incomplete": "Изменение исключений не завершено; автоматическое применение заблокировано.",
         "large_change": "Большое изменение маршрутов или охвата требует предпросмотра и подтверждения в разделе маршрутов.",
+        "manual_dns_incomplete": "DNS не ответил для ручных доменов, пригодной копии нет. Маршруты не изменены. Проверьте предпросмотр ручного источника и повторите сбор.",
+        "invalid_source": "Не удалось получить корректный список IPv4, пригодной копии нет. Маршруты не изменены. Проверьте предпросмотр источников.",
     }
 
     def __init__(self, reason: str) -> None:
@@ -1358,18 +1361,37 @@ def ensure_gobgp_peers_disabled(inventory: dict[str, int] | None = None) -> None
 def reassert_publication_pause() -> None:
     with ROUTE_MUTATION_LOCK:
         state = read_publication_control()
+        if state["mode"] == "publishing":
+            return
         if (state["mode"] in {"paused", "unconfirmed"} and state.get("updated_at")
                 and "resume_peers" not in state):
             pause_publication()
-        elif state["mode"] != "publishing":
+            return
+
+        # A live transition holds this same lock until its final write. A
+        # transition observed here was interrupted, not a reason to keep waiting.
+        interrupted = state["mode"] in {"pausing", "resuming"}
+        saved = None
+        if interrupted or (state["mode"] == "unconfirmed" and state.get("updated_at")):
+            # Only trust the original resume set, never a partial live inventory.
+            try:
+                saved = publication_resume_peers(state, {})
+            except ValueError:
+                LOGGER.error("Invalid saved BGP peer list; manual pause confirmation required")
+        confirmed = False
+        try:
             inventory = gobgp_peer_inventory()
             ensure_gobgp_peers_disabled(inventory)
-            # A late confirmation must keep the original resume set. Never
-            # reconstruct it from peers already disabled by the first attempt.
-            if state["mode"] in {"pausing", "unconfirmed"} and state.get("updated_at"):
-                saved = publication_resume_peers(state, inventory)
-                if saved is not None and set(saved).issubset(inventory):
-                    write_publication_control("paused", True, saved)
+            confirmed = saved is not None and set(saved).issubset(inventory)
+            if confirmed:
+                write_publication_control("paused", True, saved)
+        finally:
+            if interrupted and not confirmed:
+                # Explicit null prevents automatic re-capture of a lost snapshot.
+                write_json_atomic(PUBLICATION_CONTROL_FILE, {
+                    "mode": "unconfirmed", "confirmed": False, "updated_at": now_iso(),
+                    "resume_peers": saved,
+                })
 
 
 def publication_resume_peers(state: dict[str, Any], inventory: dict[str, int]) -> list[str] | None:
@@ -1638,8 +1660,8 @@ def _read_remote_fetch_cache_locked(url: str, max_bytes: int) -> tuple[str, dict
     except (TypeError, ValueError):
         return None
 
-    age_seconds = max(0, int(time.time() - fetched_ts))
-    if age_seconds > REMOTE_FETCH_CACHE_GRACE_SECONDS:
+    age_seconds = int(time.time() - fetched_ts)
+    if not 0 <= age_seconds <= REMOTE_FETCH_CACHE_GRACE_SECONDS:
         return None
 
     encoding = str(metadata.get("encoding") or "utf-8")
@@ -1669,13 +1691,18 @@ def write_remote_fetch_cache(url: str, body: bytes, metadata: dict[str, Any]) ->
         write_json_atomic(metadata_path, metadata)
 
 
-def fetch_remote_text(
+_Parsed = TypeVar("_Parsed")
+
+
+def _fetch_remote(
     url: str,
+    parse: Callable[[str], _Parsed],
     *,
     timeout_seconds: float | None = None,
     max_bytes: int | None = None,
     use_cache: bool = True,
-) -> tuple[str, dict[str, Any]]:
+    save_cache: bool = True,
+) -> tuple[_Parsed, dict[str, Any]]:
     timeout_value = float(timeout_seconds or URL_FETCH_TIMEOUT_SECONDS)
     max_size = int(max_bytes or REMOTE_FETCH_MAX_BYTES)
     if timeout_value <= 0 or max_size <= 0:
@@ -1746,18 +1773,38 @@ def fetch_remote_text(
                         "cache_hit": False,
                         "stale": False,
                     }
-                    if use_cache:
+                    # A successful HTTP transfer is not proof of a usable feed.
+                    parsed = parse(text_value)
+                    if use_cache and save_cache:
                         write_remote_fetch_cache(requested_url, body, metadata)
-                    return text_value, metadata
+                    return parsed, metadata
 
         raise RuntimeError("remote fetch did not return a response")
     except Exception:
         if use_cache:
             cached = read_remote_fetch_cache(requested_url, max_size)
             if cached is not None:
+                # Older clients cached raw HTTP 200 responses before parsing.
+                parsed = parse(cached[0])
                 LOGGER.warning("remote fetch failed; using verified cache for %s", requested_url)
-                return cached
+                return parsed, cached[1]
         raise
+
+
+def fetch_remote_text(
+    url: str,
+    *,
+    timeout_seconds: float | None = None,
+    max_bytes: int | None = None,
+    use_cache: bool = True,
+    validate: Callable[[str], bool] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    def parse(text: str) -> str:
+        if validate is not None and (re.search(r"(?m)^[ \t\ufeff]*<", text) or not validate(text)):
+            raise ValueError("remote list contains no usable records")
+        return text
+
+    return _fetch_remote(url, parse, timeout_seconds=timeout_seconds, max_bytes=max_bytes, use_cache=use_cache)
 
 
 def fetch_remote_json(
@@ -1766,14 +1813,15 @@ def fetch_remote_json(
     timeout_seconds: float | None = None,
     max_bytes: int | None = None,
     use_cache: bool = True,
+    validate: Callable[[Any], bool] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    text_value, metadata = fetch_remote_text(
-        url,
-        timeout_seconds=timeout_seconds,
-        max_bytes=max_bytes,
-        use_cache=use_cache,
-    )
-    return json.loads(text_value), metadata
+    def parse(text: str) -> Any:
+        payload = json.loads(text)
+        if validate is not None and not validate(payload):
+            raise ValueError("unexpected remote JSON format")
+        return payload
+
+    return _fetch_remote(url, parse, timeout_seconds=timeout_seconds, max_bytes=max_bytes, use_cache=use_cache)
 
 
 def fetch_url_text(url: str) -> str:
@@ -1781,15 +1829,20 @@ def fetch_url_text(url: str) -> str:
     return text_value
 
 
-def extract_prefixes_from_text(text: str) -> tuple[set[ipaddress.IPv4Network], int, int]:
+def parse_remote_prefix_list(text: str) -> tuple[set[ipaddress.IPv4Network], int, int]:
     prefixes: set[ipaddress.IPv4Network] = set()
     matches = 0
     ignored = 0
 
-    for line in text.splitlines():
-        stripped = line.strip()
-
-        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+    # Do not interpret arbitrary prose or maintenance pages as routes.
+    for line in text.lstrip("\ufeff").splitlines():
+        stripped = line.partition("#")[0].partition(";")[0].strip()
+        if not stripped:
+            continue
+        if "<" in stripped or ">" in stripped:
+            raise ValueError("unexpected markup in prefix list")
+        if not (PREFIX_RE.match(stripped) or stripped.lower().startswith(("ip-cidr,", "route ", "address="))
+                or (stripped.startswith("add ") and "address=" in stripped)):
             continue
 
         for match in PREFIX_RE.finditer(stripped):
@@ -1800,6 +1853,8 @@ def extract_prefixes_from_text(text: str) -> tuple[set[ipaddress.IPv4Network], i
                 continue
             prefixes.add(net)
 
+    if not prefixes:
+        raise ValueError("no usable IPv4 prefixes in remote list")
     return prefixes, matches, ignored
 
 
@@ -1836,7 +1891,13 @@ def normalize_manual_entry(value: str) -> tuple[str, str] | None:
     return ("domain", host)
 
 
-def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Network], dict[str, Any]]:
+def dns_failed_without_cache(item: dict[str, Any]) -> bool:
+    return not item.get("ips") and item.get("resolve_status") in {
+        "timeout", "budget_exceeded", "temporary_failure", "unavailable", "superseded",
+    }
+
+
+def collect_one_source(source: dict[str, Any], *, preview: bool = False) -> tuple[set[ipaddress.IPv4Network], dict[str, Any]]:
     name = str(source.get("name", "unnamed"))
     enabled = bool(source.get("enabled", False))
     source_type = str(source.get("type", "")).lower()
@@ -1873,6 +1934,7 @@ def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Networ
             return collected, stat
 
         manual_stats: list[dict[str, Any]] = []
+        preview_cache = None
 
         for item in raw_prefixes:
             net = parse_prefix(str(item))
@@ -1930,7 +1992,9 @@ def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Networ
                 )
                 continue
 
-            domain_prefixes, domain_stat = dns_resolve_ipv4(value)
+            if preview and preview_cache is None:
+                preview_cache = read_service_dns_cache()
+            domain_prefixes, domain_stat = dns_resolve_ipv4(value, preview_cache)
             collected.update(domain_prefixes)
             stat["accepted"] += len(domain_prefixes)
             stat["ignored"] += int(domain_stat.get("ignored", 0))
@@ -1944,6 +2008,16 @@ def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Networ
 
         stat["manual_entries"] = len(raw_manual_entries)
         stat["manual_stats"] = manual_stats
+        failures = [item["domain"] for item in manual_stats if dns_failed_without_cache(item)]
+        if failures:
+            stat["failure_code"] = "manual_dns_incomplete"
+            stat["error"] = f"Сбой DNS без доступной копии ({len(failures)}): {', '.join(failures[:3])}. Повторите проверку."
+        stat["warnings"] = []
+        for item in manual_stats:
+            if item.get("cache_hit"):
+                stat["warnings"].append(f"{item['domain']}: использованы сохранённые адреса DNS.")
+            elif item.get("note"):
+                stat["warnings"].append(f"{item['domain']}: {item['note']}")
         return collected, stat
 
     if source_type == "url":
@@ -1953,8 +2027,9 @@ def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Networ
             return collected, stat
 
         try:
-            body, provenance = fetch_remote_text(url)
-            url_prefixes, matches, ignored = extract_prefixes_from_text(body)
+            (url_prefixes, matches, ignored), provenance = _fetch_remote(
+                url, parse_remote_prefix_list, save_cache=not preview,
+            )
             collected.update(url_prefixes)
 
             stat["accepted"] = len(url_prefixes)
@@ -1967,7 +2042,8 @@ def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Networ
 
         except Exception as e:
             log_exception(f"source fetch failed: {stat.get('name')}", e)
-            stat["error"] = public_error("Не удалось загрузить источник маршрутов.")
+            stat["failure_code"] = "invalid_source"
+            stat["error"] = public_error("Не удалось получить корректный список IPv4. Проверьте адрес и формат источника.")
 
         return collected, stat
 
@@ -2057,7 +2133,7 @@ def preview_source_by_name(source_name: str, allow_large: bool = False) -> dict[
     original_enabled = bool(preview_source.get("enabled", False))
     preview_source["enabled"] = True
 
-    source_prefixes, stat = collect_one_source(preview_source)
+    source_prefixes, stat = collect_one_source(preview_source, preview=True)
 
     if AGGREGATE_PREFIXES:
         final_networks = list(ipaddress.collapse_addresses(sorted(source_prefixes)))
@@ -2065,6 +2141,15 @@ def preview_source_by_name(source_name: str, allow_large: bool = False) -> dict[
         final_networks = sorted(source_prefixes)
 
     prefixes = [str(net) for net in final_networks]
+
+    safety = build_prefix_safety(prefixes, force_reannounce=False, allow_large=allow_large, compare_previous=False)
+    if stat.get("error"):
+        safety["ok"] = False
+        safety["warnings"].append(stat["error"])
+    if stat.get("stale"):
+        minutes = stat["provenance"]["cache_age_seconds"] // 60
+        safety["warnings"].append(f"Источник не обновлён. Использована проверенная копия, возраст: {minutes} мин.")
+    safety["warnings"].extend(stat.get("warnings", []))
 
     return {
         "ok": stat.get("error") is None,
@@ -2090,12 +2175,7 @@ def preview_source_by_name(source_name: str, allow_large: bool = False) -> dict[
             "last_20": prefixes[-20:],
         },
         "diff_vs_current_advertised": additive_diff_prefixes_vs_current(prefixes),
-        "safety": build_prefix_safety(
-            prefixes,
-            force_reannounce=False,
-            allow_large=allow_large,
-            compare_previous=False,
-        ),
+        "safety": safety,
         "time": now_iso(),
     }
 
@@ -4538,6 +4618,8 @@ def validate_route_collection_health(
             continue
 
         source_type = str(stat.get("type", "")).lower()
+        if stat.get("failure_code") in RoutePolicyReviewRequired.SOURCE_FAILURES:
+            raise RoutePolicyReviewRequired(stat["failure_code"])
         if stat.get("error"):
             source_failures.append(str(stat.get("name") or "unnamed"))
         elif source_type == "url" and int(stat.get("accepted", 0) or 0) == 0:
@@ -4571,6 +4653,9 @@ def validate_route_collection_health(
 
 
 def validate_community_profile_health(plan: dict[str, Any]) -> None:
+    for profile in plan.get("profiles", []):
+        if isinstance(profile, dict) and profile.get("enabled"):
+            validate_route_collection_health(profile, {})
     failed = [str(item.get("id") or "unnamed") for item in plan.get("profiles", [])
               if isinstance(item, dict) and item.get("enabled") and item.get("errors")]
     if failed:
@@ -4745,7 +4830,7 @@ async def auto_update_loop() -> None:
                             "auto_update": True,
                             "auto_update_ok": False,
                             "auto_update_interval_seconds": interval_seconds,
-                            "error": public_error("Автообновление маршрутов не выполнено."),
+                            "error": e.public_message if isinstance(e, RoutePolicyReviewRequired) else public_error("Автообновление маршрутов не выполнено."),
                             "time": now_iso(),
                         }
                     )
@@ -5528,13 +5613,13 @@ def set_source_enabled_and_update(
                 "name": name,
                 "enabled_requested": enabled,
                 "rolled_back": True,
-                "error": public_error("Источник сохранён обратно: обновление маршрутов не выполнено."),
+                "error": e.public_message if isinstance(e, RoutePolicyReviewRequired) else public_error("Источник сохранён обратно: обновление маршрутов не выполнено."),
                 "backup": str(backup_path) if backup_path else None,
                 "time": now_iso(),
             }
             save_status(result)
             append_update_history(result, "source_toggle_failed")
-            return result, 409
+            return {**result, "detail": result["error"]}, 409
 
         return {
             "ok": True,
@@ -5695,6 +5780,8 @@ async def update(request: Request, _: str = Depends(require_auth)) -> JSONRespon
         }
         save_status(result)
         append_update_history(result, "manual_failed")
+        if isinstance(e, RoutePolicyReviewRequired) and e.reason in RoutePolicyReviewRequired.SOURCE_FAILURES:
+            return JSONResponse({**result, "detail": result["error"]}, status_code=409)
         return JSONResponse(result, status_code=500)
 
 
@@ -7764,6 +7851,7 @@ def fetch_v2fly_service_candidate_entries() -> tuple[list[dict[str, Any]], dict[
         payload, tree_provenance = fetch_remote_json(
             V2FLY_DLC_TREE_API_URL,
             timeout_seconds=SERVICE_CANDIDATE_DISCOVERY_TIMEOUT_SECONDS,
+            validate=lambda data: isinstance(data, dict) and isinstance(data.get("tree"), list) and bool(data["tree"]),
         )
         meta["provenance"] = tree_provenance
 
@@ -7800,6 +7888,7 @@ def fetch_v2fly_service_candidate_entries() -> tuple[list[dict[str, Any]], dict[
             payload, contents_provenance = fetch_remote_json(
                 V2FLY_DLC_DATA_API_URL,
                 timeout_seconds=SERVICE_CANDIDATE_DISCOVERY_TIMEOUT_SECONDS,
+                validate=lambda data: isinstance(data, list) and bool(data),
             )
             meta["fallback_provenance"] = contents_provenance
 
@@ -8722,7 +8811,8 @@ def lookup_service_dns(domain: str, deadline: float) -> tuple[set[str], dict[str
             if isinstance(e, socket.gaierror):
                 stat["resolve_error_code"] = e.errno
                 if e.errno in {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)}:
-                    no_address = e.errno == getattr(socket, "EAI_NODATA", None)
+                    # Some platforms expose identical codes for NONAME and NODATA.
+                    no_address = e.errno != socket.EAI_NONAME
                     stat["resolve_status"] = "no_ipv4" if no_address else "not_found"
                     stat["note"] = ("У домена нет IPv4-адресов; префикс не добавлен." if no_address
                                     else "DNS не вернул адрес для этого имени; префикс не добавлен.")
@@ -8927,11 +9017,7 @@ def collect_service_dns_domains(
                 collected.update(prefixes)
                 stat["domain_stats"].append(domain_stat)
             write_service_dns_cache(cache)
-    failed_without_cache = any(
-        item.get("resolve_status") in {"timeout", "budget_exceeded", "temporary_failure", "unavailable", "superseded"}
-        and not item.get("ips")
-        for item in stat["domain_stats"]
-    )
+    failed_without_cache = any(dns_failed_without_cache(item) for item in stat["domain_stats"])
     if failed_without_cache and not stat.get("error"):
         stat["error"] = "DNS-сбор не завершён, пригодного кеша нет. Применение неполного набора маршрутов заблокировано."
     stat["dns_checked_domain_count"] = len(pending)
@@ -9002,6 +9088,11 @@ def normalize_geosite_domain(value: str) -> str | None:
     return token
 
 
+def has_geosite_records(text: str) -> bool:
+    parsed = parse_geosite_plain_domains(text)
+    return bool(parsed["domains"] or parsed["includes"])
+
+
 def read_geosite_plain_text(provider: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     url = str(provider.get("url", "")).strip()
     local_path = str(provider.get("path", "")).strip()
@@ -9018,6 +9109,7 @@ def read_geosite_plain_text(provider: dict[str, Any]) -> tuple[str, dict[str, An
             text_value, provenance = fetch_remote_text(
                 url,
                 timeout_seconds=SERVICE_GEOSITE_HTTP_TIMEOUT_SECONDS,
+                validate=has_geosite_records,
             )
             meta.update({"bytes": provenance["bytes"], "provenance": provenance})
             return text_value, meta
@@ -9160,6 +9252,7 @@ def collect_geosite_plain_domains(
                 include_text, provenance = fetch_remote_text(
                     include_url,
                     timeout_seconds=SERVICE_GEOSITE_HTTP_TIMEOUT_SECONDS,
+                    validate=has_geosite_records,
                 )
                 include_meta["bytes"] = provenance["bytes"]
                 include_meta["provenance"] = provenance
@@ -9368,6 +9461,7 @@ def read_geoip_plain_text(provider: dict[str, Any]) -> tuple[str, dict[str, Any]
             text_value, provenance = fetch_remote_text(
                 url,
                 timeout_seconds=SERVICE_GEOIP_HTTP_TIMEOUT_SECONDS,
+                validate=lambda text: any(normalize_geoip_prefix_line(line) for line in text.splitlines()),
             )
             meta.update({"bytes": provenance["bytes"], "provenance": provenance})
             return text_value, meta
@@ -9533,6 +9627,11 @@ def collect_ipranges_json_provider(provider: dict[str, Any]) -> tuple[set[ipaddr
         payload, provenance = fetch_remote_json(
             url,
             timeout_seconds=SERVICE_GEOIP_HTTP_TIMEOUT_SECONDS,
+            validate=lambda data: (
+                isinstance(data, dict) and isinstance(data.get("prefixes"), list)
+                and any(isinstance(item, dict) and parse_prefix(str(item.get("ipv4Prefix", "")))
+                        for item in data["prefixes"])
+            ),
         )
         stat["source"].update(
             {
@@ -9546,10 +9645,7 @@ def collect_ipranges_json_provider(provider: dict[str, Any]) -> tuple[set[ipaddr
         stat["source"]["error"] = stat["error"]
         return set(), stat
 
-    prefixes = payload.get("prefixes") if isinstance(payload, dict) else None
-    if not isinstance(prefixes, list):
-        stat["error"] = "JSON payload must contain prefixes array"
-        return set(), stat
+    prefixes = payload["prefixes"]
 
     stat["sync_token"] = payload.get("syncToken")
     stat["creation_time"] = payload.get("creationTime")

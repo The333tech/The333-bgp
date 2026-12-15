@@ -447,6 +447,7 @@ type SourcePreviewResponse = {
     ignored?: number;
     matches?: number;
     bytes?: number;
+    stale?: boolean;
     error?: string | null;
   };
   summary?: {
@@ -2969,7 +2970,9 @@ function SourcesPage({
       const addCount = payload.diff_vs_current_advertised?.add_count ?? "—";
 
       setActionStatus(
-        `Предпросмотр источника готов: итог ${finalCount}, добавит ${addCount}.`
+        payload.ok
+          ? `Предпросмотр источника готов: итог ${finalCount}, добавит ${addCount}.`
+          : payload.stat?.error ?? "Не удалось проверить источник. Маршруты не изменены."
       );
     } catch (error) {
       setActionStatus(error instanceof Error ? error.message : String(error));
@@ -3004,6 +3007,9 @@ function SourcesPage({
       setBusyAction(null);
     }
   };
+
+  const previewFailed = !sourcePreview?.ok;
+  const previewWarning = sourcePreview?.safety?.ok === false || Boolean(sourcePreview?.safety?.warnings?.length);
 
   return (
     <motion.div className="dashboard" initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }}>
@@ -3173,10 +3179,10 @@ function SourcesPage({
             </div>
 
             <div className="source-preview-modal-status">
-              <span className={`pill ${sourcePreview.safety?.ok === false ? "warn" : "ok"}`}>
-                {sourcePreview.safety?.ok === false ? "требует проверки" : "можно добавить"}
+              <span className={`pill ${previewFailed ? "bad" : previewWarning ? "warn" : "ok"}`}>
+                {previewFailed ? "сбор не завершён" : sourcePreview.stat?.stale ? "из кэша" : previewWarning ? "требует проверки" : "можно добавить"}
               </span>
-              <span>Показано, что источник добавит к текущему опубликованному списку.</span>
+              <span>{previewFailed ? "Данные неполные. Маршруты не изменены." : "Показано, что источник добавит к текущему опубликованному списку."}</span>
             </div>
 
             <div className="preflight-mini-grid source-preview-modal-grid">
@@ -3219,7 +3225,7 @@ function SourcesPage({
                 <button
                   className="primary-button"
                   type="button"
-                  disabled={busyAction === `enable:${sourcePreview.source.name}`}
+                  disabled={previewFailed || busyAction === `enable:${sourcePreview.source.name}`}
                   onClick={async () => {
                     const name = sourcePreview.source?.name;
                     if (!name) return;

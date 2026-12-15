@@ -49,7 +49,7 @@ class DnsCacheTests(unittest.TestCase):
         self.assertEqual(stat["resolve_status"], "not_found")
         self.assertEqual(self.resolve(61, error=error)[0], set())
 
-    @unittest.skipUnless(hasattr(socket, "EAI_NODATA"), "system has no distinct no-address code")
+    @patch.object(socket, "EAI_NODATA", -505, create=True)
     def test_no_ipv4_preserves_only_bounded_grace_without_renewing_success(self):
         self.resolve(0, ["8.8.8.8"])
         error = socket.gaierror(socket.EAI_NODATA, "no address")

@@ -194,6 +194,87 @@ class PublicationControlTests(unittest.TestCase):
         self.assertEqual(state["192.0.2.3"], 2)
         self.assertEqual(result["mode"], "publishing")
 
+    def test_interrupted_resume_returns_to_pause_without_expanding_resume_set(self):
+        saved = ["192.0.2.1", "192.0.2.2"]
+        for enabled in ([], saved[:1], saved, [*saved, "192.0.2.4"]):
+            with self.subTest(enabled=enabled):
+                peers = dict.fromkeys([*saved, "192.0.2.3", "192.0.2.4"], 2)
+                peers.update(dict.fromkeys(enabled, 1))
+                main.write_publication_control("resuming", False, saved)
+
+                def cli(args, timeout=20):
+                    self.assertEqual(args[-1], "disable")
+                    peers[args[-2]] = 2
+                    return subprocess.CompletedProcess(args, 0)
+
+                with (
+                    patch.object(main, "gobgp_peer_inventory", side_effect=lambda: dict(peers)),
+                    patch.object(main, "run_cmd", side_effect=cli) as commands,
+                    patch.object(main, "apply_last_good") as restore,
+                ):
+                    asyncio.run(main.startup_update_once())
+                    self.assertTrue(main.publication_status()["confirmed"])
+                    state = main.read_publication_control()
+                    self.assertEqual(state["mode"], "paused")
+                    self.assertEqual(state["resume_peers"], saved)
+                    main.reassert_publication_pause()
+                    self.assertEqual(main.read_publication_control(), state)
+                    self.assertEqual(commands.call_count, len(enabled))
+                    restore.assert_not_called()
+
+    def test_interrupted_transition_does_not_wait_forever_for_unavailable_or_missing_peer(self):
+        peer = "192.0.2.1"
+        for mode in ("resuming", "pausing"):
+            main.write_publication_control(mode, False, [peer])
+            with patch.object(main, "gobgp_peer_inventory", side_effect=RuntimeError("offline")):
+                with self.assertRaises(RuntimeError):
+                    main.reassert_publication_pause()
+            self.assertEqual(main.read_publication_control()["mode"], "unconfirmed")
+            with patch.object(main, "gobgp_peer_inventory", return_value={}) as inventory:
+                main.reassert_publication_pause()
+                self.assertFalse(main.publication_status()["confirmed"])
+                self.assertEqual(main.read_publication_control()["resume_peers"], [peer])
+                inventory.return_value = {peer: 2}
+                main.reassert_publication_pause()
+                self.assertTrue(main.publication_status()["confirmed"])
+
+    def test_failed_state_write_does_not_prevent_stopping_partially_resumed_peers(self):
+        peer = "192.0.2.1"
+        main.write_publication_control("resuming", False, [peer])
+        with (
+            patch.object(main, "gobgp_peer_inventory", side_effect=[{peer: 1}, {peer: 2}]),
+            patch.object(main, "run_cmd") as cli,
+            patch.object(main, "write_json_atomic", side_effect=OSError("read-only")),
+        ):
+            with self.assertRaises(OSError):
+                main.reassert_publication_pause()
+            cli.assert_called_once()
+            self.assertEqual(cli.call_args.args[0][-2:], [peer, "disable"])
+        self.assertEqual(main.read_publication_control()["mode"], "resuming")
+        with patch.object(main, "gobgp_peer_inventory", return_value={peer: 2}):
+            main.reassert_publication_pause()
+            self.assertTrue(main.publication_status()["confirmed"])
+
+    def test_lost_resume_snapshot_cannot_be_inferred_from_disabled_peers(self):
+        for saved in (None, ["invalid-address"]):
+            main.write_publication_control("resuming", False, saved)
+            with patch.object(main, "gobgp_peer_inventory", return_value={"192.0.2.1": 2}):
+                for _ in range(2):
+                    main.reassert_publication_pause()
+                    self.assertEqual(main.publication_status()["mode"], "unconfirmed")
+                    self.assertFalse(main.publication_status()["confirmed"])
+                with self.assertRaises(RuntimeError):
+                    main.resume_publication()
+                main.pause_publication()
+                self.assertEqual(main.read_publication_control()["resume_peers"], [])
+
+    def test_completed_resume_is_not_undone_by_a_pending_recheck(self):
+        main.write_publication_control("publishing", True)
+        with patch.object(main, "gobgp_peer_inventory") as inventory:
+            main.reassert_publication_pause()
+            inventory.assert_not_called()
+            self.assertFalse(main.publication_is_paused())
+
     def test_failed_resume_disables_peer_again(self):
         main.write_publication_control("paused", True)
         with (
