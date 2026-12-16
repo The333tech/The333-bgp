@@ -998,23 +998,38 @@ doctor() {
 }
 
 download_manifest_file() {
-  local url="$1"
-  local output="$2"
-  curl \
-    --fail \
-    --silent \
-    --show-error \
-    --location \
-    --proto '=https' \
-    --proto-redir '=https' \
-    --max-filesize 2097152 \
-    "${url}" \
-    --output "${output}"
+  local url="$1" output="$2" headers result
+  DOWNLOAD_FAILURE=release_index
+  headers="$(mktemp)" || return 1
+  if curl --fail --silent --location --connect-timeout 10 --max-time 45 \
+    --proto '=https' --proto-redir '=https' --max-filesize 2097152 \
+    --dump-header "${headers}" "${url}" --output "${output}"; then
+    rm -f "${headers}"
+    return 0
+  fi
+  # Only the final HTTP response counts. Do not log Location or signed URLs.
+  result="$(awk '
+    /^HTTP\// { status=$2; limited=0 }
+    tolower($1)=="x-ratelimit-remaining:" && $2 ~ /^0\r?$/ { limited=1 }
+    tolower($1)=="retry-after:" && NF>1 { limited=1 }
+    END {
+      if (status==429 || (status==403 && limited)) print "release_rate_limit"
+      else if (status==403) print "release_forbidden"
+      else print "release_index"
+    }' "${headers}")"
+  rm -f "${headers}"
+  DOWNLOAD_FAILURE="${result:-release_index}"
+  case "${DOWNLOAD_FAILURE}" in
+    release_rate_limit) log "Release request rate limited. Wait for the rate limit to reset before retrying." ;;
+    release_forbidden) log "HTTP 403: access denied; no confirmed rate limit. Check access to the release." ;;
+    *) log "Release metadata unavailable. Check network, DNS and HTTPS access." ;;
+  esac
+  return 1
 }
 
 official_release_manifest_fallback_url() {
   local source_url="$1"
-  [[ -n "${TARGET_VERSION}" ]] || return 1
+  [[ "${TARGET_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?b?$ ]] || return 1
   [[ "${source_url}" =~ ^https://api\.github\.com/repos/The333tech/The333-bgp/releases(\?.*)?$ ]] \
     || return 1
   printf 'https://github.com/The333tech/The333-bgp/releases/download/v%s/update-manifest.json\n' \
@@ -1041,13 +1056,13 @@ fetch_manifest() {
     fallback_url="$(official_release_manifest_fallback_url "${MANIFEST_URL}" || true)"
     if [[ -z "${fallback_url}" ]]; then
       rm -f "${manifest_file}"
-      fail_update release_download "update manifest download failed"
+      fail_update "${DOWNLOAD_FAILURE}" "update manifest download failed"
     fi
     log "GitHub release index is unavailable; retrying the immutable v${TARGET_VERSION} release manifest."
     : > "${manifest_file}"
     if ! download_manifest_file "${fallback_url}" "${manifest_file}"; then
       rm -f "${manifest_file}"
-      fail_update release_download "update manifest download failed from both the release index and the versioned release asset"
+      fail_update "${DOWNLOAD_FAILURE}" "update manifest download failed from both the release index and the versioned release asset"
     fi
   fi
   manifest_size="$(wc -c < "${manifest_file}")"
@@ -1215,7 +1230,7 @@ PY
   log "Downloading release archive..."
   if ! curl \
     --fail \
-    --show-error \
+    --silent --connect-timeout 15 --max-time 300 \
     --location \
     --proto '=https' \
     --proto-redir '=https' \
@@ -1223,7 +1238,7 @@ PY
     "${archive_url}" \
     --output "${archive}"; then
     rm -rf "${tmp}"
-    fail_update release_download "release archive download failed"
+    fail_update release_archive "release archive download failed"
   fi
   archive_size="$(wc -c < "${archive}")"
   if (( archive_size > 268435456 )); then
@@ -1486,6 +1501,21 @@ build_update_images() {
   compose build || return 1
 }
 
+pull_release_image() {
+  local output
+  if output="$(docker_cli pull "$1" 2>&1 | tail -c 8192)"; then
+    return 0
+  fi
+  case "${output,,}" in
+    *"no space left on device"*) IMAGE_FAILURE=disk_space ;;
+    *"/blobs/"*|*"failed to copy"*|*"download failed"*|*"failed to fetch layer"*) IMAGE_FAILURE=image_layer ;;
+    *"/manifests/"*|*"manifest unknown"*|*"no matching manifest"*|*"failed to resolve reference"*) IMAGE_FAILURE=image_manifest ;;
+    *) IMAGE_FAILURE=image_prepare ;;
+  esac
+  log "Docker pull failed: ${IMAGE_FAILURE}"
+  return 1
+}
+
 prestage_prebuilt_release_images() {
   local release_dir="$1" version="$2" target_core_version="$3" references_text reference
   local -a references=()
@@ -1502,7 +1532,7 @@ prestage_prebuilt_release_images() {
       continue
     fi
     log "Preloading verified release image: ${reference%%@*}"
-    docker_cli pull "${reference}" || return 1
+    pull_release_image "${reference}" || return 1
   done
 }
 
@@ -1585,9 +1615,10 @@ update_project() {
   fi
   if [[ "$(runtime_image_mode)" == "prebuilt" ]]; then
     operation_stage preloading
+    local IMAGE_FAILURE=image_prepare
     if ! prestage_prebuilt_release_images "${release_dir}" "${selected_version}" "${target_core_version}"; then
       cleanup_release_directory "${release_tmp}"
-      fail_update image_prepare "prebuilt image preparation failed before release activation; existing containers and project files were not changed"
+      fail_update "${IMAGE_FAILURE}" "prebuilt image preparation failed before release activation; existing containers and project files were not changed"
     fi
     if ! check_update_disk_space "${target_core_version}" backup "${release_dir}"; then
       cleanup_release_directory "${release_tmp}"

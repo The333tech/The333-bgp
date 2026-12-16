@@ -320,7 +320,8 @@ export function MikroTikAssistant({
         {awgScenario ? (
           <div className="action-status-box mikrotik-profile-blocked">
             <IconAlertTriangle size={17} />
-            <span>Сначала настройте и проверьте AWG-контейнер по <a href="https://github.com/The333tech/The333-bgp/blob/main/docs/MIKROTIK_AWG.md" target="_blank" rel="noopener noreferrer">пошаговой инструкции</a>. Команды ниже создают только BGP-подключение и фильтры; они не устанавливают VPN и не запрашивают его ключи.</span>
+            <span>Сначала настройте и проверьте AWG-контейнер по <a href="https://github.com/The333tech/The333-bgp/blob/main/docs/MIKROTIK_AWG.md" target="_blank" rel="noopener noreferrer">пошаговой инструкции</a>. Команды ниже создают только BGP-подключение и фильтры; они не устанавливают VPN и не запрашивают его ключи.
+              При ошибке «no command specified» сверьте CMD и ENTRYPOINT с документацией именно вашего образа. Не копируйте команду запуска из другого контейнера.</span>
           </div>
         ) : null}
       </section>

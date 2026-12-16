@@ -382,6 +382,7 @@ type RouteExclusionsStatus = {
 };
 
 type RouteExclusionsPreview = {
+  affected_origins?: { kind: string; title: string }[] | null;
   ok: boolean;
   exclusions: string[];
   active_sha256: string;
@@ -535,19 +536,20 @@ const navItems: Array<{ id: ActivePage; title: string; icon: React.ReactNode }> 
   { id: "history", title: "История", icon: <IconHistory {...iconProps} /> }
 ];
 
-const PRODUCT_VERSION = "0.95.1b";
+const PRODUCT_VERSION = "0.96b";
 const UPDATE_VERSIONS = [
   {
-    id: "0.95.1b",
-    version: "0.95.1b",
-    title: "v0.95.1b",
+    id: "0.96b",
+    version: "0.96b",
+    title: "v0.96b",
     channel: "beta",
     status: "текущая версия",
     date: "декабрь 2026",
     changelog: [
-      "Портал повторно проверяет остановку BGP и сохраняет список пиров для ручного возобновления.",
-      "При неподтверждённой паузе обновлятор показывает пять шагов для повторной попытки. Публикация возобновляется только вручную.",
-      "При переходе с v0.95b ревизия Core 4.9.0-r3 не меняется. Более ранние ревизии требуют краткого перерыва BGP."
+      "Перед заменой кэша проверяются списки маршрутов и данные модулей. Временная ошибка ручного DNS без пригодной копии блокирует применение.",
+      "При обрыве возобновления BGP повторно проверяется пауза. Пиры не включаются автоматически. API и ZIP используют общие критерии готовности.",
+      "В портале видны следующий сбор, даты загрузки и изменения источников, связь настроек с применением и пересечения исключений.",
+      "Уточнены доступное место и причины сбоев загрузки релиза и образов. Ревизия GoBGP Core остаётся 4.9.0-r3."
     ]
   }
 ];
@@ -839,6 +841,20 @@ function sourceMetaHelp(source: { group?: string; priority?: number; type: strin
 4. Пересекающиеся CIDR агрегируются перед публикацией.`;
 }
 
+function routeScheduleLabel(route: RuntimeSettingsResponse["route_auto_update"]) {
+  switch (route.schedule_state) {
+    case "disabled": return "По расписанию не запускается";
+    case "paused": return "Ожидание возобновления BGP";
+    case "maintenance": return "Ожидание завершения обновления";
+    case "exclusions": return "Проверьте исключения маршрутов";
+    case "running": return "Идёт сбор маршрутов";
+    case "due": return "Сбор ожидает запуска";
+    default: return route.next_run_at
+      ? `${route.schedule_state === "retry" ? "Повтор" : "Следующий сбор"}: ${formatDate(route.next_run_at)}`
+      : formatDurationSeconds(route.interval_seconds);
+  }
+}
+
 function sourceStatusHelp(source: { name: string; enabled: boolean }): string {
   return source.enabled
     ? `Источник включён:
@@ -860,12 +876,18 @@ function localizeSourceDescription(description?: string): string {
 }
 
 function triggerLabel(trigger: string): string {
+  if (!trigger) return "запуск не указан";
   const labels: Record<string, string> = {
+    history_parse_failed: "ошибка чтения истории",
     startup: "запуск",
     manual: "ручное обновление",
     auto: "автообновление",
     apply_last_good: "последний удачный",
     manual_failed: "ошибка ручного обновления",
+    route_exclusions: "исключения",
+    route_exclusions_failed: "ошибка исключений",
+    source_toggle: "изменение источника",
+    source_toggle_failed: "ошибка изменения источника",
     auto_failed: "ошибка автообновления",
     startup_failed: "ошибка запуска"
   };
@@ -874,7 +896,7 @@ function triggerLabel(trigger: string): string {
 }
 
 function historyTriggerClass(trigger: string): string {
-  if (trigger.includes("failed")) return "bad";
+  if (trigger?.includes("failed")) return "bad";
   if (trigger === "startup") return "startup";
   if (trigger === "manual") return "manual";
   if (trigger === "auto") return "auto";
@@ -899,7 +921,7 @@ function historyRouteSetLabel(item: UpdateHistoryRecord): string {
   }
   if (item.selected_source) return item.selected_source;
   if (item.trigger === "apply_last_good" || item.mode === "apply_last_good") return "снимок last-good";
-  if (item.trigger.includes("failed") || item.mode.includes("failed")) return "источник не применялся";
+  if (item.trigger?.includes("failed") || item.mode?.includes("failed")) return "источник не применялся";
   return "источник не указан";
 }
 
@@ -915,7 +937,19 @@ function formatHistoryDuration(value: number | null | undefined): string {
   return formatDurationSeconds(value);
 }
 
+function settingsChangeLabel(item: UpdateHistoryRecord) {
+  const labels: Record<string, string> = { modules: "модули", sources: "источники",
+    publication: "пауза BGP", exclusions: "исключения", community: "Community" };
+  return item.settings_changed?.map(key => labels[key] ?? key).join(", ");
+}
+
 function historyEventHelp(item: UpdateHistoryRecord): string {
+  const details = [
+    item.operation_id && `Операция: ${item.operation_id}`,
+    item.compared_to && `Сравнение с успешным применением: ${item.compared_to}`,
+    settingsChangeLabel(item) && `Изменённые настройки: ${settingsChangeLabel(item)}`,
+    item.coverage_added_addresses != null && `Охват IPv4: +${formatCount(item.coverage_added_addresses)} / −${formatCount(item.coverage_removed_addresses ?? 0)} адресов`,
+  ].filter(Boolean).join("\n");
   return `Событие истории:
 1. Запуск: ${triggerLabel(item.trigger)};
 2. Статус: ${item.ok ? "успешно" : "ошибка"};
@@ -925,7 +959,8 @@ function historyEventHelp(item: UpdateHistoryRecord): string {
 6. Добавлено: ${item.added ?? "—"};
 7. Удалено: ${item.deleted ?? "—"};
 8. Без изменений: ${item.unchanged ?? "—"};
-9. Длительность: ${formatHistoryDuration(item.duration_seconds)}${item.error ? `\nОшибка: ${item.error}` : ""}`;
+9. Длительность: ${formatHistoryDuration(item.duration_seconds)}${item.error ? `\nОшибка: ${item.error}` : ""}
+${details}`;
 }
 
 const PREFLIGHT_HELP = `Предпроверка:
@@ -1659,7 +1694,9 @@ function RouteAutoUpdateModal({
         <div className="panel-title">
           <div>
             <h2>Автообновление маршрутов</h2>
-            <div className="panel-subtitle">Периодический пересчёт источников и модулей с безопасным применением в GoBGP.</div>
+            <div className="panel-subtitle">{current || settings
+              ? routeScheduleLabel((current ?? settings)!.route_auto_update)
+              : "Проверка расписания…"}</div>
           </div>
           <button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть настройки">×</button>
         </div>
@@ -2405,7 +2442,8 @@ ${moduleDataIssues.map((service) => `- ${service.title ?? service.id}: ${service
       tone: disk ? diskTone : "warn",
       help: diskTone === "ok" && disk ? undefined : `Дисковое пространство:
 Свободно: ${disk ? formatBytes(disk.free_bytes) : "нет данных"}
-Занято: ${formatPercent(disk?.used_percent)}
+Занято: ${formatPercent(disk?.used_percent)} от доступного объёма
+Резерв файловой системы: ${disk?.reserved_bytes == null ? "нет данных" : formatBytes(disk.reserved_bytes)}
 ${disk?.update_budget_mode === "adaptive" ? "Базовый запас (без файлов релиза и отката)" : "Минимум для обновления со сборкой"}: ${disk?.update_min_free_bytes ? formatBytes(disk.update_min_free_bytes) : "нет данных"}
 ${disk?.update_budget_mode === "adaptive" ? "Точный объём проверяет updater перед загрузкой образов и установкой." : ""}
 
@@ -3063,6 +3101,7 @@ function SourcesPage({
             const staticCount = source.prefixes?.length ?? 0;
             const value = source.url ?? `${staticCount} CIDR · ${manualCount} ручных строк`;
             const enableAction = `${source.enabled ? "disable" : "enable"}:${source.name}`;
+            const freshness = data.sources?.freshness?.[source.name];
 
             return (
               <article className={`source-card ${source.enabled ? "selected enabled" : ""}`} key={source.name}>
@@ -3106,6 +3145,12 @@ function SourcesPage({
                   <span>Значение</span>
                   <div className="source-value-stack">
                     <div className="mono-cell scroll-drag-x">{value}</div>
+                    {source.type === "url" && <div className="source-observation">
+                      {freshness ? <><span>Загружен: {formatDate(freshness.fetched_at)}</span>
+                        <span>Без изменений с {formatDate(freshness.unchanged_since)}</span>
+                        {freshness.last_modified && <span>По данным источника: {formatDate(freshness.last_modified)}</span>}</>
+                        : "Нет данных об успешной загрузке"}
+                    </div>}
                   </div>
                 </div>
 
@@ -3581,6 +3626,12 @@ function RouteExclusionsPanel({ auth, onApplied }: { auth: AuthState; onApplied:
           <strong>{formatCount(preview.current_count)} → {formatCount(preview.candidate_count)} маршрутов</strong>
           <span>Добавлено: {formatCount(preview.change.added_prefixes)} · Удалено: {formatCount(preview.change.removed_prefixes)} · Community изменены: {formatCount(preview.change.changed_communities)}</span>
           <span>Охват IPv4: +{formatCount(preview.change.coverage_added_addresses)} / −{formatCount(preview.change.coverage_removed_addresses)} адресов</span>
+          {preview.exclusions.length > 0 && <>
+            <span>Исключение действует на весь IP или подсеть. На общем адресе CDN могут находиться другие сайты.</span>
+            <span>{!preview.affected_origins ? "Происхождение адресов не подтверждено."
+              : preview.affected_origins.length === 0 ? "Пересечений с известными источниками и модулями нет."
+              : `Затронуты: ${preview.affected_origins.map(row => `${row.kind === "service" ? "модуль" : "источник"} «${row.title}»`).join(", ")}`}</span>
+          </>}
           {preview.change.requires_approval && <strong>Значительное изменение. Применение возможно только после явного подтверждения.</strong>}
         </div>
       )}
@@ -3838,7 +3889,7 @@ function RoutesPage({
         <MetricCard
           label="Автообновление маршрутов"
           value={routeAutoUpdate ? (routeAutoUpdate.enabled ? "Включено" : "Выключено") : "—"}
-          note={routeAutoUpdate ? formatDurationSeconds(routeAutoUpdate.interval_seconds) : "настройки загружаются"}
+          note={routeAutoUpdate ? routeScheduleLabel(routeAutoUpdate) : "настройки загружаются"}
           tone={routeAutoUpdate?.enabled ? "ok" : "warn"}
           onClick={onOpenAutoUpdate}
           ariaLabel="Настроить автообновление маршрутов"
@@ -4328,7 +4379,7 @@ function DiagnosticsPage({ data, auth }: { data: PortalData; auth: AuthState | n
     data.diagnostics?.gobgp_neighbor_detail?.trim() || "Нет данных",
     "",
     "=== Целостность маршрутов ===",
-    `GoBGP RIB: ${formatCount(data.diagnostics?.gobgp_rib_count ?? 0)}`,
+    `GoBGP RIB: ${data.diagnostics?.gobgp_rib_count == null ? "нет данных" : formatCount(data.diagnostics.gobgp_rib_count)}`,
     `Опубликованный набор: ${typeof advertisedCount === "number" ? formatCount(advertisedCount) : advertisedCount}`,
     `Последний удачный набор: ${typeof lastGoodCount === "number" ? formatCount(lastGoodCount) : lastGoodCount}`,
     `Community: ${bgpCommunity}`,
@@ -4379,6 +4430,7 @@ function DiagnosticsPage({ data, auth }: { data: PortalData; auth: AuthState | n
             </span>
           </div>
 
+          <div className="panel-subtitle">«Отправлено» показывает данные GoBGP. На MikroTik отдельно проверьте приём после фильтра и активный маршрут до нужного IP. При смене пути существующее соединение может потребовать переподключения.</div>
           {neighborRows.length > 0 ? (
             <div className="table-scroll">
               <table className="data-table neighbor-table">
@@ -4534,7 +4586,7 @@ function HistoryPage({ data }: { data: PortalData }) {
                       <span className={`history-trigger-pill ${historyTriggerClass(item.trigger)}`}>
                         {triggerLabel(item.trigger)}
                       </span>
-                      <strong>{item.final_count ?? "—"} маршрутов</strong>
+                       <strong>{item.final_count == null ? "— маршрутов" : formatRuUnit(item.final_count, "маршрут", "маршрута", "маршрутов")}</strong>
                     </div>
                     <div className="history-entry-subtitle">
                       {formatDate(item.time)} · {historyRouteSetLabel(item)}
@@ -4556,7 +4608,9 @@ function HistoryPage({ data }: { data: PortalData }) {
                   <span className="history-change-chip same">{item.unchanged ?? "—"} без изм.</span>
                   <span className="history-change-chip duration">{formatHistoryDuration(item.duration_seconds)}</span>
                   {item.mode && <span className="history-change-chip mode">режим {item.mode}</span>}
+                  {item.operation_id && <span className="history-change-chip mode">#{item.operation_id.slice(0, 8)}</span>}
                 </div>
+                {!!item.settings_changed?.length && <div className="history-entry-subtitle">Изменения настроек: {settingsChangeLabel(item)}</div>}
 
                 {item.error && <div className="history-error-text">{item.error}</div>}
               </div>
@@ -7756,6 +7810,8 @@ export default function App() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const loadGeneration = useRef(0);
+  const lastResponses = useRef<Record<string, string>>({});
+  const detailed = activePage === "diagnostics" || activePage === "mikrotik";
   const [timeZone, setTimeZoneState] = useState(() => getStoredPortalTimeZone());
   const [timeSettingsOpen, setTimeSettingsOpen] = useState(false);
   const [routeAutoUpdateOpen, setRouteAutoUpdateOpen] = useState(false);
@@ -7782,13 +7838,19 @@ export default function App() {
   }, []);
 
   const loadData = useCallback(async () => {
-    if (!auth || updateLocked.current) return;
+    if (!auth) {
+      lastResponses.current = {};
+      return;
+    }
+    if (updateLocked.current) return;
 
     const generation = ++loadGeneration.current;
     const options = { signal: AbortSignal.timeout(15_000) };
     const results = await Promise.allSettled([
       apiReadiness(auth, options),
-      apiFetch<DiagnosticsResponse>("/api/diagnostics", auth, options),
+      apiFetch<DiagnosticsResponse>("/api/diagnostics", auth, detailed ? options : {
+        ...options, headers: { "X-The333-Diagnostics": "compact" }
+      }),
       apiFetch<SourcesResponse>("/api/sources", auth, options),
       apiFetch<UpdateHistoryResponse>("/api/update-history", auth, options),
       apiFetch<ServicesResponse>("/api/services", auth, options),
@@ -7809,10 +7871,18 @@ export default function App() {
       history: value(history), services: value(services), serverResources: value(serverResources),
       runtimeSettings: value(runtimeSettings), jobs: value(jobs) });
     const labels = ["готовность", "диагностика", "источники", "история", "модули", "ресурсы VM", "расписания", "задачи"];
-    const failures = results.flatMap((result, index) => result.status === "rejected" ? [labels[index]] : []);
-    setLoadError(failures.length ? `Не удалось получить данные: ${failures.join(", ")}. Проверка повторится автоматически.` : null);
+    const failures = results.flatMap((result, index) => {
+      const label = labels[index];
+      if (result.status === "fulfilled") {
+        lastResponses.current[label] = new Date().toISOString();
+        return [];
+      }
+      const previous = lastResponses.current[label];
+      return [previous ? `${label} (последний ответ: ${formatDate(previous)})` : label];
+    });
+    setLoadError(failures.length ? `Нет свежих данных: ${failures.join(", ")}. Проверка повторится автоматически.` : null);
     setLoginError(null);
-  }, [auth]);
+  }, [auth, detailed]);
 
   useEffect(() => {
     void loadData();

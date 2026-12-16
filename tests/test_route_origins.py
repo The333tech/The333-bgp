@@ -15,6 +15,16 @@ def networks(*prefixes):
 
 
 class RouteOriginTests(unittest.TestCase):
+    def test_exclusion_overlap_in_both_directions_and_unknown(self):
+        with origin_collection() as collector:
+            record_origin("source", "one", "One", networks("1.1.1.0/24"))
+            record_origin("service", "two", "Two", networks("1.1.1.5/32", "8.8.8.16/32"))
+            for value, expected in (("1.1.1.5", {"One", "Two"}), ("8.8.8.0/24", {"Two"}), ("1.1.2.0/24", set())):
+                owners = main.exclusion_owners(collector, main.normalize_exclusions([value]))
+                self.assertEqual({row["title"] for row in owners}, expected)
+            collector.complete = False
+            self.assertIsNone(main.exclusion_owners(collector, main.normalize_exclusions(["1.1.1.5"])))
+
     def test_aggregation_keeps_owners_of_subranges_and_shared_addresses(self):
         collector = RouteOrigins()
         collector.add("source", "a", "List A", networks("1.1.1.0/25"))

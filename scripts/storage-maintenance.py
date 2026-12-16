@@ -42,6 +42,9 @@ def show_plan(plan: dict) -> None:
         print(f"  Оставлено без изменений: {message}")
     if plan["unmanaged"]:
         print(f"Неучтённые/ручные файлы: {len(plan['unmanaged'])}; автоматически не удаляются.")
+        archives = plan["unmanaged_archives"]
+        print(f"  Из них архивов .tar.gz: {archives['count']}, логический размер {size_text(archives['logical_bytes'])}. "
+              "Не включены в расчёт освобождения места.")
 
 
 def main() -> int:

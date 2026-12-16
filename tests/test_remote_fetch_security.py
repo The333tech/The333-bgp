@@ -201,6 +201,27 @@ class RemoteFetchTests(unittest.TestCase):
         self.enterContext(patch.object(main.httpx, "Client", side_effect=self.client_factory(handler)))
         return {"name": "feed", "enabled": True, "type": "url", "url": "https://source.example/list"}
 
+    def test_freshness_changes_only_with_successful_content_changes(self):
+        source = self.serve(b"1.1.1.1", b"1.1.1.1", None, b"8.8.8.8")
+        url = source["url"]
+        self.assertIsNone(main.source_freshness(url))
+        with patch.object(main, "now_iso", return_value="2026-12-01T10:00:00+00:00"):
+            main.collect_one_source(source)
+        first = main.source_freshness(url)
+        with patch.object(main, "now_iso", return_value="2026-12-02T10:00:00+00:00"):
+            main.collect_one_source(source)
+        second = main.source_freshness(url)
+        self.assertEqual(second["unchanged_since"], first["fetched_at"])
+        self.assertNotEqual(second["fetched_at"], first["fetched_at"])
+        main.collect_one_source(source)
+        self.assertEqual(main.source_freshness(url), second)
+        with patch.object(main, "now_iso", return_value="2026-12-03T10:00:00+00:00"):
+            main.collect_one_source(source)
+        third = main.source_freshness(url)
+        self.assertNotEqual(third["unchanged_since"], first["fetched_at"])
+        self.assertEqual(third["unchanged_since"], third["fetched_at"])
+        self.assertEqual(set(third), {"fetched_at", "unchanged_since", "last_modified"})
+
     def test_invalid_list_preserves_validated_cache_without_refreshing_it(self):
         invalid = [b"", b"# no routes", b"10.0.0.0/8", b"<html>8.8.8.8</html>",
                    b"<!DOCTYPE html>\n8.8.8.8\n", b"Error: client IP 8.8.8.8", None]

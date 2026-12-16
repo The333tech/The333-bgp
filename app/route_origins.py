@@ -1,6 +1,7 @@
 """Origins captured by the publication transaction, before route aggregation."""
 
 import ipaddress
+from bisect import bisect_right
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -77,11 +78,29 @@ def capture_route_origins(function):
 
 @contextmanager
 def origin_collection():
-    token = _current.set(RouteOrigins())
+    origins = RouteOrigins()
+    token = _current.set(origins)
     try:
-        yield
+        yield origins
     finally:
         _current.reset(token)
+
+
+def exclusion_owners(origins: RouteOrigins, exclusions: list[ipaddress.IPv4Network]):
+    """Intersect pre-aggregation networks with sorted, disjoint exclusions."""
+    if not exclusions:
+        return []
+    if not origins.complete or not origins.owners:
+        return None
+    starts = [int(network.network_address) for network in exclusions]
+    matches = []
+    for _, owner in sorted(origins.owners.items()):
+        for network in owner["networks"]:
+            index = bisect_right(starts, int(network.broadcast_address)) - 1
+            if index >= 0 and exclusions[index].broadcast_address >= network.network_address:
+                matches.append({"kind": owner["kind"], "title": owner["title"]})
+                break
+    return matches
 
 
 def record_origin(kind: str, identifier: str, title: str, networks: set[ipaddress.IPv4Network]) -> None:

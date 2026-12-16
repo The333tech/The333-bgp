@@ -863,6 +863,45 @@ with tarfile.open(archive_path, mode="r:gz") as archive:
 PY
 }
 
+download_manifest_file() {
+  local url="$1" output="$2" headers result
+  DOWNLOAD_FAILURE=release_index
+  headers="$(mktemp)" || return 1
+  if curl --fail --silent --location --connect-timeout 10 --max-time 45 \
+    --proto '=https' --proto-redir '=https' --max-filesize 2097152 \
+    --dump-header "${headers}" "${url}" --output "${output}"; then
+    rm -f "${headers}"
+    return 0
+  fi
+  # Only the final HTTP response counts. Do not log Location or signed URLs.
+  result="$(awk '
+    /^HTTP\// { status=$2; limited=0 }
+    tolower($1)=="x-ratelimit-remaining:" && $2 ~ /^0\r?$/ { limited=1 }
+    tolower($1)=="retry-after:" && NF>1 { limited=1 }
+    END {
+      if (status==429 || (status==403 && limited)) print "release_rate_limit"
+      else if (status==403) print "release_forbidden"
+      else print "release_index"
+    }' "${headers}")"
+  rm -f "${headers}"
+  DOWNLOAD_FAILURE="${result:-release_index}"
+  case "${DOWNLOAD_FAILURE}" in
+    release_rate_limit) log "Release request rate limited. Wait for the rate limit to reset before retrying." ;;
+    release_forbidden) log "HTTP 403: access denied; no confirmed rate limit. Check access to the release." ;;
+    *) log "Release metadata unavailable. Check network, DNS and HTTPS access." ;;
+  esac
+  return 1
+}
+
+fetch_install_index() {
+  local output="$1"
+  download_manifest_file "${RELEASE_INDEX_URL}" "${output}" && return 0
+  [[ "${RELEASE_INDEX_URL}" == 'https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=20' ]] || return 1
+  [[ "${INSTALL_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?b?$ ]] || return 1
+  log "Using the official versioned manifest for v${INSTALL_VERSION}."
+  download_manifest_file "https://github.com/The333tech/The333-bgp/releases/download/v${INSTALL_VERSION}/update-manifest.json" "${output}"
+}
+
 download_repo_if_needed() {
   if [[ -f "${SCRIPT_DIR}/docker/backend.Dockerfile" && -d "${SCRIPT_DIR}/app" && -d "${SCRIPT_DIR}/portal" ]]; then
     printf '%s\n' "${SCRIPT_DIR}"
@@ -872,18 +911,9 @@ download_repo_if_needed() {
   need_cmd curl || fail "curl is required"
   local tmp index_file index_size manifest version_json archive_url sha archive archive_size archive_limit
   tmp="$(mktemp -d)"
-  log "Reading release index: ${RELEASE_INDEX_URL}"
+  log "Reading release index..."
   index_file="${tmp}/release-index.json"
-  if ! curl \
-    --fail \
-    --silent \
-    --show-error \
-    --location \
-    --proto '=https' \
-    --proto-redir '=https' \
-    --max-filesize 2097152 \
-    "${RELEASE_INDEX_URL}" \
-    --output "${index_file}"; then
+  if ! fetch_install_index "${index_file}"; then
     rm -rf "${tmp}"
     fail "release index download failed"
   fi
@@ -896,7 +926,10 @@ download_repo_if_needed() {
     rm -rf "${tmp}"
     fail "release index validation failed"
   fi
-  version_json="$(printf '%s' "${manifest}" | select_install_version_json)"
+  if ! version_json="$(printf '%s' "${manifest}" | select_install_version_json)"; then
+    rm -rf "${tmp}"
+    fail "requested release is not in the manifest"
+  fi
   archive_url="$(printf '%s' "${version_json}" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("archive_url") or "").strip())')"
   sha="$(printf '%s' "${version_json}" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("sha256") or "").strip())')"
   [[ "${archive_url}" == https://* ]] || fail "release archive URL must use HTTPS"
@@ -911,10 +944,10 @@ print(max(0, min(268435456, usage.free - reserve)))
 PY
   )"
   (( archive_limit > 0 )) || fail "not enough free disk space for release download"
-  log "Downloading verified release archive: ${archive_url}"
+  log "Downloading release archive for SHA-256 verification..."
   if ! curl \
     --fail \
-    --show-error \
+    --silent --connect-timeout 15 --max-time 300 \
     --location \
     --proto '=https' \
     --proto-redir '=https' \
@@ -1035,7 +1068,7 @@ write_env() {
   update_url="${PRODUCT_UPDATE_MANIFEST_URL:-https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=20}"
   host_updater_token="${HOST_UPDATER_TOKEN:-$(make_token)}"
   product_version="$(tr -d '[:space:]' < "${PROJECT_DIR}/VERSION" 2>/dev/null || true)"
-  product_version="${product_version:-0.95.1b}"
+  product_version="${product_version:-0.96b}"
   image_mode="$(runtime_image_mode)"
   RESOLVED_GOBGP_IMAGE=""
   RESOLVED_BACKEND_IMAGE=""
@@ -1043,7 +1076,6 @@ write_env() {
   if [[ "${image_mode}" == "prebuilt" ]]; then
     resolve_prebuilt_image_refs "${PROJECT_DIR}/update-manifest.json" "${product_version}"
   fi
-  log "Update manifest: ${update_url}"
   log "Runtime image mode: ${image_mode}"
 
   if [[ -f "${PROJECT_DIR}/.env" ]]; then
@@ -1271,7 +1303,7 @@ ensure_env_defaults() {
 
   local product_version update_url backup_env
   product_version="$(tr -d '[:space:]' < "${PROJECT_DIR}/VERSION" 2>/dev/null || true)"
-  product_version="${product_version:-0.95.1b}"
+  product_version="${product_version:-0.96b}"
   update_url="${PRODUCT_UPDATE_MANIFEST_URL:-$(awk -F= '$1 == "PRODUCT_UPDATE_MANIFEST_URL" {print $2; exit}' "${PROJECT_DIR}/.env" | tr -d '[:space:]')}"
   update_url="${update_url:-https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=20}"
 

@@ -68,10 +68,16 @@ export type SourceItem = {
 export type SourcesResponse = {
   ok: boolean;
   sources: SourceItem[];
+  freshness?: Record<string, { fetched_at: string; unchanged_since: string; last_modified?: string | null } | null>;
   time: string;
 };
 
 export type UpdateHistoryRecord = {
+  operation_id?: string;
+  compared_to?: string | null;
+  settings_changed?: string[];
+  coverage_added_addresses?: number;
+  coverage_removed_addresses?: number;
   time: string;
   trigger: string;
   ok: boolean;
@@ -114,6 +120,7 @@ export type ServerResourcesResponse = {
     total_bytes: number;
     used_bytes: number;
     free_bytes: number;
+    reserved_bytes?: number;
     used_percent: number | null;
     free_percent?: number | null;
     pressure?: "normal" | "warning" | "critical";
@@ -145,6 +152,8 @@ export type RuntimeSettingsResponse = {
     enabled: boolean;
     interval_minutes: number;
     interval_seconds: number;
+    next_run_at?: string | null;
+    schedule_state?: "scheduled" | "running" | "due" | "disabled" | "paused" | "maintenance" | "exclusions" | "retry";
     minimum_minutes: number;
     maximum_minutes: number;
   };

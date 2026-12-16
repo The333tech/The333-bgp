@@ -313,9 +313,21 @@ class Retention:
         managed_names = {r["archive"] for r in records}
         unmanaged = sorted(p.name for p in self.backups.iterdir()
                            if p.name != ".retention" and p.name not in managed_names) if self.backups.exists() else []
+        archive_sizes = []
+        for name in unmanaged:
+            if not name.endswith(".tar.gz"):
+                continue
+            try:
+                info = (self.backups / name).lstat()
+            except OSError:
+                skipped.append("Не удалось измерить один из неучтённых архивов")
+                continue
+            if stat.S_ISREG(info.st_mode):
+                archive_sizes.append(info.st_size)
         return {"keep": self.keep, "protected": sorted(protected_names), "files": [] if blockers else files,
                 "images": [] if blockers else sorted(images, key=lambda i: i["id"]), "blockers": blockers,
                 "skipped": skipped, "unmanaged": unmanaged,
+                "unmanaged_archives": {"count": len(archive_sizes), "logical_bytes": sum(archive_sizes)},
                 "archive_bytes": 0 if blockers else sum(f["bytes"] for f in files),
                 "image_space_note": "Размеры образов логические: общие слои и build cache не позволяют обещать такой же объём освобождения."}
 

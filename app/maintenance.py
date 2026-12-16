@@ -41,7 +41,8 @@ def write_state(directory: Path, value: dict) -> None:
             json.dump(value, handle, ensure_ascii=False)
             handle.flush()
             os.fsync(handle.fileno())
-            os.fchmod(handle.fileno(), 0o644)
+            if os.name == "posix":
+                os.fchmod(handle.fileno(), 0o644)
         os.replace(name, directory / "operation.json")
         if hasattr(os, "O_DIRECTORY"):
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
