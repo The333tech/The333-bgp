@@ -210,10 +210,14 @@ class StorageBudgetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"UPDATE_CONTAINERD_ROOT": ""}):
             proc = Path(directory)
             (proc / "12").mkdir()
-            (proc / "12" / "cmdline").write_bytes(b"/usr/bin/containerd\0--root\0/custom/images\0")
-            self.assertEqual(containerd_root(info, proc), Path("/custom/images"))
+            custom = proc / "custom" / "images"
+            (proc / "12" / "cmdline").write_bytes(b"/usr/bin/containerd\0--root\0" + str(custom).encode() + b"\0")
+            self.assertEqual(containerd_root(info, proc), custom)
             (proc / "13").mkdir()
-            (proc / "13" / "cmdline").write_bytes(b"/usr/bin/containerd\0--root=/other/images\0")
+            (proc / "13" / "cmdline").write_bytes(b"/usr/bin/containerd\0--root=relative\0")
+            with self.assertRaisesRegex(ValueError, "not absolute"):
+                containerd_root(info, proc)
+            (proc / "13" / "cmdline").write_bytes(b"/usr/bin/containerd\0--root=" + str(proc / "other").encode() + b"\0")
             with self.assertRaises(ValueError):
                 containerd_root(info, proc)
             with patch.dict(os.environ, {"UPDATE_CONTAINERD_ROOT": directory}):

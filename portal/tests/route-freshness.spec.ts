@@ -53,6 +53,55 @@ test("warns about stale routes but not intentionally disabled updates", async ({
   await expect(systemStatus).not.toContainText("Свежесть маршрутов");
 });
 
+test("compact polling, schedule, feed dates and correlated apply history", async ({ page, context }, testInfo) => {
+  const requests: (string | undefined)[] = [];
+  await degradedFixture(context, { readinessStatus: 503, diagnosticsStatus: 200 });
+  await context.route("**/backend/api/diagnostics", async route => {
+    requests.push(route.request().headers()["x-the333-diagnostics"]);
+    await route.fallback();
+  });
+  const time = "2026-12-01T10:00:00Z";
+  await context.route("**/backend/api/runtime-settings", route => route.fulfill({ json: {
+    ok: true, route_auto_update: { enabled: true, interval_minutes: 60, interval_seconds: 3600,
+      schedule_state: "scheduled", next_run_at: time }, automatic_backup: {}, time
+  } }));
+  await context.route("**/backend/api/sources", route => route.fulfill({ json: {
+    ok: true, sources: [{ name: "test-feed", type: "url", enabled: true, url: "https://example.com/list" }],
+    freshness: { "test-feed": { fetched_at: time, unchanged_since: time, last_modified: time } }, time
+  } }));
+  await context.route("**/backend/api/update-history", route => route.fulfill({ json: {
+    ok: true, count: 1, history: [{ ok: true, time, trigger: "manual", final_count: 2,
+      operation_id: "abcdef001234", settings_changed: ["sources", "modules"],
+      added: 1, deleted: 0, unchanged: 1, duration_seconds: 4, selected_sources: ["test-feed"] }]
+  } }));
+  await page.goto("/");
+  const nav = (name: string) => page.locator("button.nav-item").filter({ hasText: name }).click();
+  await nav("Источники маршрутов");
+  await expect(page.locator(".source-card")).toContainText("Без изменений с");
+  await expect(page.locator(".source-card")).toContainText("По данным источника");
+  await expect(page.locator(".source-observation")).toBeInViewport();
+  await expect(page.locator(".dashboard:has(.source-observation)")).toHaveCSS("opacity", "1");
+  await page.screenshot({ path: testInfo.outputPath("observed-source.png") });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.locator(".source-observation").evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBeTruthy();
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await nav("История");
+  await expect(page.locator(".history-entry").first()).toContainText("Изменения настроек: источники, модули");
+  await expect(page.locator(".history-entry").first()).toContainText("#abcdef00");
+  await expect(page.locator(".dashboard:has(.history-entry)")).toHaveCSS("opacity", "1");
+  await expect(page.locator(".history-entry").first()).toContainText("2 маршрута");
+  expect(await page.locator(".history-change-chip").first().evaluate(el => el.clientHeight)).toBeLessThan(42);
+  await page.screenshot({ path: testInfo.outputPath("apply-history.png") });
+  await nav("Маршруты");
+  await expect(page.getByText(/Следующий сбор:/).first()).toBeVisible();
+  expect(requests[0]).toBe("compact");
+  await nav("Подключения");
+  await expect.poll(() => requests.at(-1)).toBeUndefined();
+  await context.route("**/backend/api/diagnostics", route => route.abort());
+  await nav("Дашборд");
+  await expect(page.getByRole("alert")).toContainText("диагностика (последний ответ:");
+});
+
 async function degradedFixture(context: BrowserContext, state: {
   readinessStatus: number; diagnosticsStatus: number; invalidReady?: boolean; sourcesStatus?: number; historyStatus?: number;
 }) {
@@ -92,6 +141,30 @@ async function degradedFixture(context: BrowserContext, state: {
     return route.fulfill({ status: 503, body: "Unavailable in fixture" });
   });
 }
+
+test("source preview distinguishes blocked, cached and fresh lists", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 200, diagnosticsStatus: 200 });
+  await context.route("**/backend/api/sources", (route) => route.fulfill({ json: {
+    ok: true, sources: [{ name: "feed", type: "url", enabled: false, url: "https://source.example/list" }],
+  } }));
+  let state = "failed";
+  await context.route("**/backend/api/sources/preview/feed", (route) => route.fulfill({ json: {
+    ok: state !== "failed", source: { name: "feed", enabled: false },
+    stat: { stale: state === "cached" },
+    safety: { ok: state !== "failed", warnings: state === "fresh" ? [] : [state === "cached" ? "Возраст: 12 мин." : "Сбой DNS"] },
+  } }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Источники маршрутов", exact: true }).click();
+  const modal = page.getByRole("dialog", { name: "Предпросмотр feed" });
+  for (const [mode, label] of [["failed", "сбор не завершён"], ["cached", "из кэша"], ["fresh", "можно добавить"]]) {
+    state = mode;
+    await page.locator(".source-preview-button").click();
+    await expect(modal.locator(".pill")).toHaveText(label);
+    await expect(modal.getByRole("button", { name: "Включить и применить" })).toBeEnabled({ enabled: mode !== "failed" });
+    if (mode !== "fresh") await expect(modal).toContainText(mode === "failed" ? "Сбой DNS" : "Возраст: 12 мин.");
+    await modal.locator(".timezone-actions .ghost-button").click();
+  }
+});
 
 test("structured readiness 503 preserves independent status and route failure", async ({ page, context }) => {
   await degradedFixture(context, { readinessStatus: 503, diagnosticsStatus: 200 });

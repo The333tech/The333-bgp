@@ -91,6 +91,38 @@ class RuntimeSettingsTests(unittest.TestCase):
             self.assertEqual(second["reason"], "state_unchanged")
             self.assertEqual(len(list(backup_dir.glob("*.zip"))), 1)
 
+    def test_zip_restore_keeps_current_pause_and_saved_peers(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data, config = root / "data", root / "config"
+        data.mkdir()
+        config.mkdir()
+        self.enterContext(patch.multiple(main, DATA_DIR=data, CONFIG_DIR=config,
+            SYSTEM_BACKUP_DIR=data / "system_backups", SYSTEM_RESTORE_STAGING_DIR=data / ".restore_staging",
+            PUBLICATION_CONTROL_FILE=data / "publication_control.json",
+            RUNTIME_SETTINGS_FILE=data / "runtime_settings.json"))
+        for name in ("run_data_migrations", "ensure_sources_file", "ensure_community_profiles_file",
+                     "ensure_service_state_file"):
+            self.enterContext(patch.object(main, name))
+        update = self.enterContext(patch.object(main, "update_now"))
+        command = self.enterContext(patch.object(main, "run_cmd"))
+        self.enterContext(patch.object(main, "gobgp_peer_inventory",
+                                      return_value={"192.0.2.1": 2, "192.0.2.2": 2}))
+        main.write_publication_control("publishing", True)
+        main.write_runtime_settings(main.default_runtime_settings())
+        original = config / "custom.list"
+        original.write_text("before", encoding="utf-8")
+        archive = main.create_system_backup()["backup_name"]
+        original.write_text("after", encoding="utf-8")
+        main.write_publication_control("paused", True, ["192.0.2.2"])
+        restored = main.restore_system_backup(archive, apply_routes=True)
+        self.assertEqual(original.read_text(encoding="utf-8"), "before")
+        self.assertTrue(main.publication_status()["confirmed"])
+        self.assertEqual(main.read_publication_control()["resume_peers"], ["192.0.2.2"])
+        self.assertFalse(restored["apply_routes"])
+        self.assertTrue((main.SYSTEM_BACKUP_DIR / restored["pre_restore_backup"]).is_file())
+        update.assert_not_called()
+        command.assert_not_called()
+
     def test_automatic_backup_due_uses_last_check_and_interval(self) -> None:
         settings = main.default_runtime_settings()
         settings["automatic_backup"].update(

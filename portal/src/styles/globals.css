@@ -1996,6 +1996,15 @@ body,
   min-width: 0;
 }
 
+.source-observation {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .sources-card-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(620px, 100%), 1fr));
@@ -5672,12 +5681,15 @@ body.scroll-drag-active * {
 .history-scroll-list {
   max-height: none !important;
   min-height: 0 !important;
+  align-content: start;
+  grid-auto-rows: max-content;
   gap: 10px !important;
   overflow-y: auto;
 }
 
 .history-entry {
   min-width: 0;
+  align-content: start;
   contain: layout paint style;
   content-visibility: auto;
   contain-intrinsic-size: 86px 520px;

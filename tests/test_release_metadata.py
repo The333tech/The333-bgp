@@ -202,7 +202,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.assertNotIn("python", gobgp.lower())
         self.assertNotIn("VCS_REF", core_service)
         self.assertIn('org.opencontainers.image.revision="${GOBGP_REF}"', gobgp)
-        self.assertIn("GOBGP_CORE_IMAGE_VERSION=4.9.0-r3", gobgp)
+        self.assertIn("GOBGP_CORE_IMAGE_VERSION=4.9.0-r4", gobgp)
         portal_dockerfile = (ROOT / "portal" / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("apk upgrade --no-cache", portal_dockerfile)
         self.assertIn("user[[:space:]]", portal_dockerfile)
@@ -288,11 +288,12 @@ class ReleaseMetadataTests(unittest.TestCase):
             (ROOT / "docker" / "gobgp.Dockerfile").read_text(encoding="utf-8"),
         ]
         expected_values = [
+            "golang:1.27.5-alpine3.24@sha256:",
             "GOBGP_TAG_REF=96ef11aedd066031f1bacb2c587baaa769ba07eb",
             "GOBGP_REF=01c5c4c27f9a1ac3b5927f433b5115f9b0eee791",
-            "GOBGP_X_NET_VERSION=v0.60.0",
-            "GOBGP_X_SYS_VERSION=v0.48.0",
-            "GOBGP_X_TEXT_VERSION=v0.42.0",
+            "GOBGP_X_NET_VERSION=v0.64.0",
+            "GOBGP_X_SYS_VERSION=v0.50.0",
+            "GOBGP_X_TEXT_VERSION=v0.44.0",
             "GOBGP_GRPC_VERSION=v1.83.2",
         ]
 
@@ -305,7 +306,7 @@ class ReleaseMetadataTests(unittest.TestCase):
 
         self.assertEqual(compose.count("GOBGP_VERSION: v4.9.0"), 2)
         self.assertNotIn("GOBGP_VERSION: v4.7.0", compose)
-        self.assertIn("GOBGP_CORE_IMAGE_VERSION:-4.9.0-r3", compose)
+        self.assertIn("GOBGP_CORE_IMAGE_VERSION:-4.9.0-r4", compose)
 
         self.assertIn('rev-parse "refs/tags/${GOBGP_VERSION}"', build_script)
         self.assertIn('test "$(git -C /src/gobgp rev-parse HEAD)" = "${GOBGP_REF}"', build_script)

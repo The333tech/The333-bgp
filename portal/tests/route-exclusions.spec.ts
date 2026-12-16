@@ -18,6 +18,7 @@ test("previews exclusions and applies only after explicit confirmation", async (
       return route.fulfill({ json: {
         ok: true, exclusions: ["1.1.1.0/25"], active_sha256: "a".repeat(64),
         current_count: 2, candidate_count: 2, pending: false,
+        affected_origins: [{ kind: "source", title: "Test list" }, { kind: "service", title: "Example CDN" }],
         change: {
           current_sha256: "b".repeat(64), candidate_sha256: "c".repeat(64),
           added_prefixes: 1, removed_prefixes: 1, changed_communities: 0,
@@ -51,6 +52,8 @@ test("previews exclusions and applies only after explicit confirmation", async (
   await panel.getByRole("textbox", { name: "IPv4-адреса и CIDR для исключения" }).fill("1.1.1.0/25");
   await panel.getByRole("button", { name: "Предпросмотр" }).click();
   await expect(panel).toContainText("128 адресов");
+  await expect(panel).toContainText("источник «Test list», модуль «Example CDN»");
+  await expect(panel).toContainText("На общем адресе CDN");
   expect(previewCount).toBe(1);
   expect(applyCount).toBe(0);
   await page.screenshot({ path: testInfo.outputPath("route-exclusions-preview.png"), fullPage: true });

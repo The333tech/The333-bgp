@@ -167,10 +167,61 @@ class DnsBudgetTests(unittest.TestCase):
         self.assertTrue(routes)
         self.assertEqual(stat["domain_stats"][0]["resolve_attempts"], 2)
 
+    def test_manual_domain_timeout_after_grace_blocks_update_before_any_publish(self):
+        source = {"name": "manual", "enabled": True, "type": "static",
+                  "manual_entries": ["first.example", "8.8.8.8"]}
+        with patch.object(dns_resolver, "resolve_ipv4", return_value=["1.1.1.1"]):
+            original, _ = main.collect_one_source(source)
+        with patch.object(dns_resolver, "resolve_ipv4", side_effect=TimeoutError()):
+            cached, stat = main.collect_one_source(source)
+            self.assertEqual(original, cached)
+            self.assertIsNone(stat["error"])
+            self.assertTrue(stat["manual_stats"][0]["cache_hit"])
+        with (
+            patch.object(main.time, "time", return_value=time.time() + main.SERVICE_DNS_CACHE_GRACE_SECONDS + 2),
+            patch.object(dns_resolver, "resolve_ipv4", side_effect=TimeoutError()),
+            patch.object(main, "read_sources_config", return_value=[source]),
+            patch.object(main, "publication_is_paused", return_value=False),
+            patch.object(main, "read_route_exclusions_state", return_value={"active": [], "pending": None}),
+            patch.object(main, "read_lines", return_value=[]),
+            patch.object(main, "collect_service_prefixes_for_update", return_value=([], {})),
+            patch.object(main, "build_community_route_plan", side_effect=AssertionError("partial plan")),
+            patch.object(main, "apply_prefixes") as apply,
+            patch.object(main, "write_last_good_snapshot") as save,
+        ):
+            preview = main.preview_source_by_name("manual")
+            self.assertFalse(preview["ok"])
+            self.assertFalse(preview["safety"]["ok"])
+            self.assertIn("first.example", str(preview["safety"]["warnings"]))
+            for trigger in ("auto", "manual"):
+                with self.assertRaises(main.RoutePolicyReviewRequired) as blocked:
+                    main.update_now(False, trigger)
+                self.assertIn("DNS", blocked.exception.public_message)
+            apply.assert_not_called()
+            save.assert_not_called()
+            source["manual_entries"] = ["8.8.8.8"]
+            self.assertTrue(main.preview_source_by_name("manual")["ok"])
+
+    def test_manual_no_cache_distinguishes_unavailable_from_negative_and_recovery(self):
+        source = {"name": "test", "enabled": True, "type": "static", "manual_entries": ["first.example", "9.9.9.9"]}
+        with patch.object(dns_resolver, "resolve_ipv4", side_effect=TimeoutError("private")):
+            _, stat = main.collect_one_source(source)
+            self.assertIn("DNS", stat["error"])
+            self.assertNotIn("private", str(stat))
+        with patch.object(dns_resolver, "resolve_ipv4", side_effect=socket.gaierror(socket.EAI_NONAME, "private")):
+            routes, stat = main.collect_one_source(source)
+            self.assertIsNone(stat["error"])
+            self.assertTrue(stat["warnings"])
+            self.assertEqual(len(routes), 1)
+        with patch.object(dns_resolver, "resolve_ipv4", return_value=["8.8.8.8"]):
+            routes, stat = main.collect_one_source(source)
+            self.assertIsNone(stat["error"])
+            self.assertEqual(len(routes), 2)
+
     def test_negative_dns_answers_do_not_block_other_domains_or_retry(self):
+        nodata = getattr(socket, "EAI_NODATA", socket.EAI_NONAME)
         for code, status in ((socket.EAI_NONAME, "not_found"),
-                             (getattr(socket, "EAI_NODATA", socket.EAI_NONAME),
-                              "no_ipv4" if hasattr(socket, "EAI_NODATA") else "not_found")):
+                             (nodata, "no_ipv4" if nodata != socket.EAI_NONAME else "not_found")):
             with self.subTest(code=code), patch.object(dns_resolver, "resolve_ipv4", side_effect=[
                 socket.gaierror(code, "private resolver message"), ["8.8.8.8"]
             ]) as resolve:

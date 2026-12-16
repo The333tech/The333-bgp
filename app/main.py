@@ -18,13 +18,14 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import AsyncIterator, Coroutine, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urljoin, urlparse
 
 import httpx2 as httpx
@@ -33,10 +34,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 
 from app import dns_resolver
 from app.maintenance import ACTIVE_STATUSES, MaintenanceBusy, mutation_lease, read_state
+from app.route_schedule import RouteSchedule
 from app.update_failures import public_failure
 from app.update_storage import RESERVE as UPDATE_DISK_RESERVE, configured_floor, filesystem_reserve
 from app.route_policy import assess_route_change, normalize_exclusions, route_plan_sha256, subtract_exclusions
-from app.route_origins import RouteOrigins, capture_route_origins, captured_origins, lookup_origins, origin_collection, read_origins, record_origin
+from app.route_origins import (RouteOrigins, capture_route_origins, captured_origins, exclusion_owners,
+                               lookup_origins, origin_collection, read_origins, record_origin)
 from app.session_store import SessionStore, load_or_create_salt
 
 
@@ -200,11 +203,14 @@ PUBLIC_OPERATION_ERROR = "Операция не выполнена. Подроб
 
 
 class RoutePolicyReviewRequired(RuntimeError):
+    SOURCE_FAILURES = {"manual_dns_incomplete", "invalid_source"}
     MESSAGES = {
         "stale_preview": "Маршруты или настройки изменились; повторите предпросмотр.",
         "changed_after_backup": "Маршруты изменились после резервирования; повторите предпросмотр.",
         "exclusions_incomplete": "Изменение исключений не завершено; автоматическое применение заблокировано.",
         "large_change": "Большое изменение маршрутов или охвата требует предпросмотра и подтверждения в разделе маршрутов.",
+        "manual_dns_incomplete": "DNS не ответил для ручных доменов, пригодной копии нет. Маршруты не изменены. Проверьте предпросмотр ручного источника и повторите сбор.",
+        "invalid_source": "Не удалось получить корректный список IPv4, пригодной копии нет. Маршруты не изменены. Проверьте предпросмотр источников.",
     }
 
     def __init__(self, reason: str) -> None:
@@ -592,7 +598,7 @@ def read_product_version() -> str:
     except Exception:
         pass
 
-    return "0.95.1b"
+    return "0.96b"
 
 
 def product_version_weight(value: str) -> tuple[int, int, int, int]:
@@ -974,6 +980,37 @@ def write_runtime_settings(settings: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy(normalized)
 
 
+ROUTE_SCHEDULE = RouteSchedule()
+
+
+@lru_cache(maxsize=1)
+def snapshot_collection_time(path: Path, modified_ns: int, size: int):
+    snapshot = read_json(path, {})
+    if isinstance(snapshot, dict) and snapshot.get("prefixes"):
+        return snapshot.get("updated_at")
+    return None
+
+
+def route_schedule_status(route):
+    if not route["enabled"]:
+        return {"schedule_state": "disabled", "next_run_at": None}
+    if publication_is_paused():
+        return {"schedule_state": "paused", "next_run_at": None}
+    if read_state(MAINTENANCE_DIR).get("status") in ACTIVE_STATUSES or product_update_job_pending():
+        return {"schedule_state": "maintenance", "next_run_at": None}
+    try:
+        if read_route_exclusions_state()["pending"] is not None:
+            return {"schedule_state": "exclusions", "next_run_at": None}
+    except RuntimeError:
+        return {"schedule_state": "exclusions", "next_run_at": None}
+    try:
+        info = LAST_GOOD_SNAPSHOT_FILE.stat()
+        stamp = snapshot_collection_time(LAST_GOOD_SNAPSHOT_FILE, info.st_mtime_ns, info.st_size)
+    except FileNotFoundError:
+        stamp = None
+    return ROUTE_SCHEDULE.status(route, stamp)
+
+
 def runtime_settings_payload() -> dict[str, Any]:
     settings = read_runtime_settings()
     route = settings["route_auto_update"]
@@ -983,6 +1020,7 @@ def runtime_settings_payload() -> dict[str, Any]:
         **settings,
         "route_auto_update": {
             **route,
+            **route_schedule_status(route),
             "interval_seconds": int(route["interval_minutes"]) * 60,
             "minimum_minutes": ROUTE_AUTO_UPDATE_MIN_MINUTES,
             "maximum_minutes": ROUTE_AUTO_UPDATE_MAX_MINUTES,
@@ -1218,8 +1256,10 @@ def migrate_default_sources() -> dict[str, Any]:
 
 
 def gobgp_ready() -> bool:
-    result = run_cmd(gobgp_cli_args(["global"]), timeout=5)
-    return result.returncode == 0
+    try:
+        return run_cmd(gobgp_cli_args(["global"]), timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def gobgp_text(args: list[str]) -> str:
@@ -1358,18 +1398,37 @@ def ensure_gobgp_peers_disabled(inventory: dict[str, int] | None = None) -> None
 def reassert_publication_pause() -> None:
     with ROUTE_MUTATION_LOCK:
         state = read_publication_control()
+        if state["mode"] == "publishing":
+            return
         if (state["mode"] in {"paused", "unconfirmed"} and state.get("updated_at")
                 and "resume_peers" not in state):
             pause_publication()
-        elif state["mode"] != "publishing":
+            return
+
+        # A live transition holds this same lock until its final write. A
+        # transition observed here was interrupted, not a reason to keep waiting.
+        interrupted = state["mode"] in {"pausing", "resuming"}
+        saved = None
+        if interrupted or (state["mode"] == "unconfirmed" and state.get("updated_at")):
+            # Only trust the original resume set, never a partial live inventory.
+            try:
+                saved = publication_resume_peers(state, {})
+            except ValueError:
+                LOGGER.error("Invalid saved BGP peer list; manual pause confirmation required")
+        confirmed = False
+        try:
             inventory = gobgp_peer_inventory()
             ensure_gobgp_peers_disabled(inventory)
-            # A late confirmation must keep the original resume set. Never
-            # reconstruct it from peers already disabled by the first attempt.
-            if state["mode"] in {"pausing", "unconfirmed"} and state.get("updated_at"):
-                saved = publication_resume_peers(state, inventory)
-                if saved is not None and set(saved).issubset(inventory):
-                    write_publication_control("paused", True, saved)
+            confirmed = saved is not None and set(saved).issubset(inventory)
+            if confirmed:
+                write_publication_control("paused", True, saved)
+        finally:
+            if interrupted and not confirmed:
+                # Explicit null prevents automatic re-capture of a lost snapshot.
+                write_json_atomic(PUBLICATION_CONTROL_FILE, {
+                    "mode": "unconfirmed", "confirmed": False, "updated_at": now_iso(),
+                    "resume_peers": saved,
+                })
 
 
 def publication_resume_peers(state: dict[str, Any], inventory: dict[str, int]) -> list[str] | None:
@@ -1470,7 +1529,7 @@ def publication_status() -> dict[str, Any]:
 
 @app.get("/api/routes/publication")
 async def api_publication_status(_: str = Depends(require_auth)) -> JSONResponse:
-    return JSONResponse(publication_status())
+    return JSONResponse(await asyncio.to_thread(publication_status))
 
 
 @app.post("/api/routes/publication/pause")
@@ -1480,8 +1539,8 @@ async def api_publication_pause(_: str = Depends(require_auth)) -> JSONResponse:
     except Exception as exc:
         log_exception("BGP publication pause failed", exc)
         return JSONResponse({"detail": "Не удалось подтвердить остановку всех BGP-пиров. Проверьте состояние GoBGP и роутеров.",
-                             "publication": publication_status()}, status_code=503)
-    return JSONResponse(publication_status())
+                             "publication": await asyncio.to_thread(publication_status)}, status_code=503)
+    return JSONResponse(await asyncio.to_thread(publication_status))
 
 
 @app.post("/api/routes/publication/resume")
@@ -1491,8 +1550,8 @@ async def api_publication_resume(_: str = Depends(require_auth)) -> JSONResponse
     except Exception as exc:
         log_exception("BGP publication resume failed", exc)
         return JSONResponse({"detail": "Не удалось возобновить BGP. Публикация остаётся остановленной; проверьте GoBGP и last-good.",
-                             "publication": publication_status()}, status_code=503)
-    return JSONResponse(publication_status())
+                             "publication": await asyncio.to_thread(publication_status)}, status_code=503)
+    return JSONResponse(await asyncio.to_thread(publication_status))
 
 
 def read_gobgp_generation() -> str:
@@ -1638,8 +1697,8 @@ def _read_remote_fetch_cache_locked(url: str, max_bytes: int) -> tuple[str, dict
     except (TypeError, ValueError):
         return None
 
-    age_seconds = max(0, int(time.time() - fetched_ts))
-    if age_seconds > REMOTE_FETCH_CACHE_GRACE_SECONDS:
+    age_seconds = int(time.time() - fetched_ts)
+    if not 0 <= age_seconds <= REMOTE_FETCH_CACHE_GRACE_SECONDS:
         return None
 
     encoding = str(metadata.get("encoding") or "utf-8")
@@ -1665,17 +1724,53 @@ def write_remote_fetch_cache(url: str, body: bytes, metadata: dict[str, Any]) ->
     with REMOTE_FETCH_CACHE_LOCK:
         body_path, metadata_path = remote_fetch_cache_paths(url)
         REMOTE_FETCH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        previous = read_json(metadata_path, {})
+        metadata["unchanged_since"] = metadata["fetched_at"]
+        if (isinstance(previous, dict) and previous.get("requested_url") == url
+                and previous.get("sha256") == metadata["sha256"] and body_path.is_file()):
+            metadata["unchanged_since"] = previous.get("unchanged_since") or previous.get("fetched_at") or metadata["fetched_at"]
         write_bytes_atomic(body_path, body)
         write_json_atomic(metadata_path, metadata)
 
 
-def fetch_remote_text(
+def source_freshness(url: str) -> dict[str, Any] | None:
+    # Read only the small sidecar, never send redirects, headers or signed URLs.
+    with REMOTE_FETCH_CACHE_LOCK:
+        body, path = remote_fetch_cache_paths(url)
+        info = read_json(path, {})
+        if not isinstance(info, dict) or info.get("requested_url") != url or not body.is_file():
+            return None
+    try:
+        fetched = datetime.fromisoformat(info["fetched_at"])
+        since = datetime.fromisoformat(info.get("unchanged_since") or info["fetched_at"])
+        if not fetched.tzinfo or not since.tzinfo:
+            return None
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return None
+    modified = None
+    if isinstance(info.get("last_modified"), str):
+        try:
+            date = parsedate_to_datetime(info["last_modified"])
+            if date.tzinfo:
+                modified = date.isoformat()
+        except (ValueError, TypeError, OverflowError, IndexError):
+            pass
+    return {"fetched_at": fetched.isoformat(), "unchanged_since": min(since, fetched).isoformat(),
+            "last_modified": modified}
+
+
+_Parsed = TypeVar("_Parsed")
+
+
+def _fetch_remote(
     url: str,
+    parse: Callable[[str], _Parsed],
     *,
     timeout_seconds: float | None = None,
     max_bytes: int | None = None,
     use_cache: bool = True,
-) -> tuple[str, dict[str, Any]]:
+    save_cache: bool = True,
+) -> tuple[_Parsed, dict[str, Any]]:
     timeout_value = float(timeout_seconds or URL_FETCH_TIMEOUT_SECONDS)
     max_size = int(max_bytes or REMOTE_FETCH_MAX_BYTES)
     if timeout_value <= 0 or max_size <= 0:
@@ -1746,18 +1841,38 @@ def fetch_remote_text(
                         "cache_hit": False,
                         "stale": False,
                     }
-                    if use_cache:
+                    # A successful HTTP transfer is not proof of a usable feed.
+                    parsed = parse(text_value)
+                    if use_cache and save_cache:
                         write_remote_fetch_cache(requested_url, body, metadata)
-                    return text_value, metadata
+                    return parsed, metadata
 
         raise RuntimeError("remote fetch did not return a response")
     except Exception:
         if use_cache:
             cached = read_remote_fetch_cache(requested_url, max_size)
             if cached is not None:
+                # Older clients cached raw HTTP 200 responses before parsing.
+                parsed = parse(cached[0])
                 LOGGER.warning("remote fetch failed; using verified cache for %s", requested_url)
-                return cached
+                return parsed, cached[1]
         raise
+
+
+def fetch_remote_text(
+    url: str,
+    *,
+    timeout_seconds: float | None = None,
+    max_bytes: int | None = None,
+    use_cache: bool = True,
+    validate: Callable[[str], bool] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    def parse(text: str) -> str:
+        if validate is not None and (re.search(r"(?m)^[ \t\ufeff]*<", text) or not validate(text)):
+            raise ValueError("remote list contains no usable records")
+        return text
+
+    return _fetch_remote(url, parse, timeout_seconds=timeout_seconds, max_bytes=max_bytes, use_cache=use_cache)
 
 
 def fetch_remote_json(
@@ -1766,14 +1881,15 @@ def fetch_remote_json(
     timeout_seconds: float | None = None,
     max_bytes: int | None = None,
     use_cache: bool = True,
+    validate: Callable[[Any], bool] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    text_value, metadata = fetch_remote_text(
-        url,
-        timeout_seconds=timeout_seconds,
-        max_bytes=max_bytes,
-        use_cache=use_cache,
-    )
-    return json.loads(text_value), metadata
+    def parse(text: str) -> Any:
+        payload = json.loads(text)
+        if validate is not None and not validate(payload):
+            raise ValueError("unexpected remote JSON format")
+        return payload
+
+    return _fetch_remote(url, parse, timeout_seconds=timeout_seconds, max_bytes=max_bytes, use_cache=use_cache)
 
 
 def fetch_url_text(url: str) -> str:
@@ -1781,15 +1897,20 @@ def fetch_url_text(url: str) -> str:
     return text_value
 
 
-def extract_prefixes_from_text(text: str) -> tuple[set[ipaddress.IPv4Network], int, int]:
+def parse_remote_prefix_list(text: str) -> tuple[set[ipaddress.IPv4Network], int, int]:
     prefixes: set[ipaddress.IPv4Network] = set()
     matches = 0
     ignored = 0
 
-    for line in text.splitlines():
-        stripped = line.strip()
-
-        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+    # Do not interpret arbitrary prose or maintenance pages as routes.
+    for line in text.lstrip("\ufeff").splitlines():
+        stripped = line.partition("#")[0].partition(";")[0].strip()
+        if not stripped:
+            continue
+        if "<" in stripped or ">" in stripped:
+            raise ValueError("unexpected markup in prefix list")
+        if not (PREFIX_RE.match(stripped) or stripped.lower().startswith(("ip-cidr,", "route ", "address="))
+                or (stripped.startswith("add ") and "address=" in stripped)):
             continue
 
         for match in PREFIX_RE.finditer(stripped):
@@ -1800,6 +1921,8 @@ def extract_prefixes_from_text(text: str) -> tuple[set[ipaddress.IPv4Network], i
                 continue
             prefixes.add(net)
 
+    if not prefixes:
+        raise ValueError("no usable IPv4 prefixes in remote list")
     return prefixes, matches, ignored
 
 
@@ -1836,7 +1959,13 @@ def normalize_manual_entry(value: str) -> tuple[str, str] | None:
     return ("domain", host)
 
 
-def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Network], dict[str, Any]]:
+def dns_failed_without_cache(item: dict[str, Any]) -> bool:
+    return not item.get("ips") and item.get("resolve_status") in {
+        "timeout", "budget_exceeded", "temporary_failure", "unavailable", "superseded",
+    }
+
+
+def collect_one_source(source: dict[str, Any], *, preview: bool = False) -> tuple[set[ipaddress.IPv4Network], dict[str, Any]]:
     name = str(source.get("name", "unnamed"))
     enabled = bool(source.get("enabled", False))
     source_type = str(source.get("type", "")).lower()
@@ -1873,6 +2002,7 @@ def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Networ
             return collected, stat
 
         manual_stats: list[dict[str, Any]] = []
+        preview_cache = None
 
         for item in raw_prefixes:
             net = parse_prefix(str(item))
@@ -1930,7 +2060,9 @@ def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Networ
                 )
                 continue
 
-            domain_prefixes, domain_stat = dns_resolve_ipv4(value)
+            if preview and preview_cache is None:
+                preview_cache = read_service_dns_cache()
+            domain_prefixes, domain_stat = dns_resolve_ipv4(value, preview_cache)
             collected.update(domain_prefixes)
             stat["accepted"] += len(domain_prefixes)
             stat["ignored"] += int(domain_stat.get("ignored", 0))
@@ -1944,6 +2076,16 @@ def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Networ
 
         stat["manual_entries"] = len(raw_manual_entries)
         stat["manual_stats"] = manual_stats
+        failures = [item["domain"] for item in manual_stats if dns_failed_without_cache(item)]
+        if failures:
+            stat["failure_code"] = "manual_dns_incomplete"
+            stat["error"] = f"Сбой DNS без доступной копии ({len(failures)}): {', '.join(failures[:3])}. Повторите проверку."
+        stat["warnings"] = []
+        for item in manual_stats:
+            if item.get("cache_hit"):
+                stat["warnings"].append(f"{item['domain']}: использованы сохранённые адреса DNS.")
+            elif item.get("note"):
+                stat["warnings"].append(f"{item['domain']}: {item['note']}")
         return collected, stat
 
     if source_type == "url":
@@ -1953,8 +2095,9 @@ def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Networ
             return collected, stat
 
         try:
-            body, provenance = fetch_remote_text(url)
-            url_prefixes, matches, ignored = extract_prefixes_from_text(body)
+            (url_prefixes, matches, ignored), provenance = _fetch_remote(
+                url, parse_remote_prefix_list, save_cache=not preview,
+            )
             collected.update(url_prefixes)
 
             stat["accepted"] = len(url_prefixes)
@@ -1967,7 +2110,8 @@ def collect_one_source(source: dict[str, Any]) -> tuple[set[ipaddress.IPv4Networ
 
         except Exception as e:
             log_exception(f"source fetch failed: {stat.get('name')}", e)
-            stat["error"] = public_error("Не удалось загрузить источник маршрутов.")
+            stat["failure_code"] = "invalid_source"
+            stat["error"] = public_error("Не удалось получить корректный список IPv4. Проверьте адрес и формат источника.")
 
         return collected, stat
 
@@ -2057,7 +2201,7 @@ def preview_source_by_name(source_name: str, allow_large: bool = False) -> dict[
     original_enabled = bool(preview_source.get("enabled", False))
     preview_source["enabled"] = True
 
-    source_prefixes, stat = collect_one_source(preview_source)
+    source_prefixes, stat = collect_one_source(preview_source, preview=True)
 
     if AGGREGATE_PREFIXES:
         final_networks = list(ipaddress.collapse_addresses(sorted(source_prefixes)))
@@ -2065,6 +2209,15 @@ def preview_source_by_name(source_name: str, allow_large: bool = False) -> dict[
         final_networks = sorted(source_prefixes)
 
     prefixes = [str(net) for net in final_networks]
+
+    safety = build_prefix_safety(prefixes, force_reannounce=False, allow_large=allow_large, compare_previous=False)
+    if stat.get("error"):
+        safety["ok"] = False
+        safety["warnings"].append(stat["error"])
+    if stat.get("stale"):
+        minutes = stat["provenance"]["cache_age_seconds"] // 60
+        safety["warnings"].append(f"Источник не обновлён. Использована проверенная копия, возраст: {minutes} мин.")
+    safety["warnings"].extend(stat.get("warnings", []))
 
     return {
         "ok": stat.get("error") is None,
@@ -2090,12 +2243,7 @@ def preview_source_by_name(source_name: str, allow_large: bool = False) -> dict[
             "last_20": prefixes[-20:],
         },
         "diff_vs_current_advertised": additive_diff_prefixes_vs_current(prefixes),
-        "safety": build_prefix_safety(
-            prefixes,
-            force_reannounce=False,
-            allow_large=allow_large,
-            compare_previous=False,
-        ),
+        "safety": safety,
         "time": now_iso(),
     }
 
@@ -2974,11 +3122,48 @@ def compact_history_record(result: dict[str, Any], trigger: str) -> dict[str, An
     }
 
 
-def append_update_history(result: dict[str, Any], trigger: str) -> None:
+def route_setting_revisions() -> dict[str, str]:
+    groups = {
+        "sources": (SOURCES_FILE,),
+        "modules": (SERVICE_STATE_FILE, SERVICE_USER_CATALOG_FILE, SERVICE_REMOVED_CATALOG_FILE),
+        "community": (COMMUNITY_PROFILES_FILE,),
+        "publication": (PUBLICATION_CONTROL_FILE,),
+        "exclusions": (ROUTE_EXCLUSIONS_FILE,),
+    }
+    revisions = {}
+    for group, paths in groups.items():
+        try:
+            values = []
+            for path in paths:
+                data = read_json(path, None, strict=True) if path.is_file() else None
+                if isinstance(data, dict) and group != "publication":
+                    data = {k: v for k, v in data.items() if k != "updated_at"}
+                values.append(data)
+            revisions[group] = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+    return revisions
+
+
+def append_update_history(result: dict[str, Any], trigger: str, *, revisions=None) -> None:
     try:
         with STATE_WRITE_LOCK:
             UPDATE_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
             record = compact_history_record(result, trigger)
+            record["operation_id"] = ROUTE_JOB_ID.get() or secrets.token_hex(16)
+            if revisions is not None:
+                previous = next((row for row in reversed(read_update_history(UPDATE_HISTORY_MAX_LINES))
+                                 if isinstance(row, dict) and row.get("ok")
+                                 and isinstance(row.get("settings_revision"), dict)), {})
+                baseline = previous.get("settings_revision", {})
+                record["settings_revision"] = revisions
+                record["compared_to"] = previous.get("operation_id")
+                record["settings_changed"] = sorted(k for k in revisions.keys() & baseline.keys()
+                                                    if revisions[k] != baseline[k])
+                change = result.get("meta", {}).get("safety", {}).get("route_change", {})
+                if record["ok"] and change:
+                    for field in ("coverage_added_addresses", "coverage_removed_addresses"):
+                        record[field] = change.get(field)
             with UPDATE_HISTORY_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
                 f.flush()
@@ -3014,13 +3199,17 @@ def read_update_history(limit: int = 100) -> list[dict[str, Any]]:
 
     for line in lines[-limit:]:
         try:
-            records.append(json.loads(line))
-        except Exception:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("invalid history entry")
+            records.append(row)
+        except ValueError:
             records.append(
                 {
                     "ok": False,
                     "mode": "history_parse_failed",
-                    "raw": line,
+                    "trigger": "history_parse_failed",
+                    "error": "Запись истории повреждена.",
                 }
             )
 
@@ -3406,7 +3595,7 @@ async def run_background_job(job_id: str, kind: str, target: Any) -> None:
     if not claim_queued_job(job_id):
         return
 
-    token = ROUTE_JOB_ID.set(job_id if kind == "route_update" else None)
+    token = ROUTE_JOB_ID.set(job_id if kind in {"route_update", "route_exclusions_apply"} else None)
     try:
         if kind == "product_update":
             result = await asyncio.to_thread(target)
@@ -3428,6 +3617,11 @@ async def run_background_job(job_id: str, kind: str, target: Any) -> None:
         raise
     except Exception as e:
         log_exception(f"background job failed: {kind}", e)
+        if kind == "route_exclusions_apply":
+            await asyncio.to_thread(append_update_history, {
+                "ok": False, "mode": "route_exclusions_failed",
+                "error": "Исключения не применены. Проверьте состояние и повторите предпросмотр.",
+            }, "route_exclusions_failed", revisions=route_setting_revisions())
         update_job_record(
             job_id,
             {
@@ -3727,18 +3921,16 @@ def create_system_backup(trigger: str = "manual", reason: str | None = None) -> 
         "state_sha256": state_sha256,
     }
 
-    tmp_path = backup_path.with_suffix(".zip.tmp")
+    fd, name = tempfile.mkstemp(prefix=".backup-", suffix=".zip.tmp", dir=SYSTEM_BACKUP_DIR)
+    tmp_path = Path(name)
     try:
-        with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-            archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-            for path, arcname in files:
-                archive.write(path, arcname)
-        os.chmod(tmp_path, 0o600)
-        archive_fd = os.open(tmp_path, os.O_RDONLY)
-        try:
-            os.fsync(archive_fd)
-        finally:
-            os.close(archive_fd)
+        with os.fdopen(fd, "wb") as handle:
+            with zipfile.ZipFile(handle, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                for path, arcname in files:
+                    archive.write(path, arcname)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, backup_path)
         fsync_directory(backup_path.parent)
     finally:
@@ -4269,7 +4461,7 @@ async def api_product_update_job(request: Request, _: str = Depends(require_auth
             return JSONResponse({"detail": f"{failure['message']} {failure['action']}", "failure": failure},
                                 status_code=409)
 
-    disk = read_server_resources().get("disk", {})
+    disk = (await asyncio.to_thread(read_server_resources)).get("disk", {})
     if not bool(disk.get("update_ready", False)):
         free_mb = int(disk.get("free_bytes", 0) or 0) // (1024 * 1024)
         required_mb = int(disk.get("update_min_free_bytes", UPDATE_MIN_FREE_BYTES) or 0) // (1024 * 1024)
@@ -4339,7 +4531,7 @@ async def api_product_update_status(_: str = Depends(require_auth)) -> JSONRespo
 
 
 @app.get("/api/jobs")
-async def api_jobs(limit: int = 50, _: str = Depends(require_auth)) -> JSONResponse:
+def api_jobs(limit: int = 50, _: str = Depends(require_auth)) -> JSONResponse:
     return JSONResponse(
         {
             "ok": True,
@@ -4350,7 +4542,7 @@ async def api_jobs(limit: int = 50, _: str = Depends(require_auth)) -> JSONRespo
 
 
 @app.get("/api/jobs/{job_id}")
-async def api_job(job_id: str, _: str = Depends(require_auth)) -> JSONResponse:
+def api_job(job_id: str, _: str = Depends(require_auth)) -> JSONResponse:
     with JOBS_LOCK:
         job = find_job(job_id)
 
@@ -4433,7 +4625,8 @@ def preview_route_exclusions(exclusions: list[str]) -> dict[str, Any]:
             raise RuntimeError("Нет последнего успешного снимка маршрутов для сравнения.")
         current_prefixes, current_attributes = read_last_good_snapshot()
         current = {prefix: current_attributes.get(prefix, []) for prefix in current_prefixes}
-        candidate, meta = collect_route_policy_candidate(normalized)
+        with origin_collection() as origins:
+            candidate, meta = collect_route_policy_candidate(normalized)
         change = assess_route_change(current, candidate, MAX_DELTA_PERCENT)
         return {
             "ok": True,
@@ -4443,6 +4636,7 @@ def preview_route_exclusions(exclusions: list[str]) -> dict[str, Any]:
             "candidate_count": len(candidate),
             "change": change,
             "exclusion_stats": meta["exclusions"],
+            "affected_origins": exclusion_owners(origins, normalize_exclusions(normalized)),
             "pending": state["pending"] is not None,
             "time": now_iso(),
         }
@@ -4478,11 +4672,12 @@ def apply_route_exclusions(
         write_json_atomic(ROUTE_EXCLUSIONS_FILE, state)
         result = {
             "ok": True, "mode": "route_exclusions_apply", "prefix_summary": summarize_prefixes(prefixes),
-            "meta": {"route_set_sha256": route_set_sha256(prefixes), "final_count_with_services": len(prefixes)},
+            "meta": {"route_set_sha256": route_set_sha256(prefixes), "final_count_with_services": len(prefixes),
+                     "safety": {"route_change": change}},
             "apply": apply_result, "backup_name": backup["backup_name"], "time": now_iso(),
         }
         save_status(result)
-        append_update_history(result, "route_exclusions")
+        append_update_history(result, "route_exclusions", revisions=route_setting_revisions())
         return result
 
 
@@ -4538,6 +4733,8 @@ def validate_route_collection_health(
             continue
 
         source_type = str(stat.get("type", "")).lower()
+        if stat.get("failure_code") in RoutePolicyReviewRequired.SOURCE_FAILURES:
+            raise RoutePolicyReviewRequired(stat["failure_code"])
         if stat.get("error"):
             source_failures.append(str(stat.get("name") or "unnamed"))
         elif source_type == "url" and int(stat.get("accepted", 0) or 0) == 0:
@@ -4571,6 +4768,9 @@ def validate_route_collection_health(
 
 
 def validate_community_profile_health(plan: dict[str, Any]) -> None:
+    for profile in plan.get("profiles", []):
+        if isinstance(profile, dict) and profile.get("enabled"):
+            validate_route_collection_health(profile, {})
     failed = [str(item.get("id") or "unnamed") for item in plan.get("profiles", [])
               if isinstance(item, dict) and item.get("enabled") and item.get("errors")]
     if failed:
@@ -4674,21 +4874,41 @@ def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", 
     }
 
     save_status(result)
-    append_update_history(result, trigger)
     return result
 
 
 def update_now(force_reannounce: bool = False, trigger: str = "manual", allow_large: bool = False) -> dict[str, Any]:
     with ROUTE_MUTATION_LOCK:
-        return _update_now_locked(force_reannounce, trigger, allow_large)
+        revisions = route_setting_revisions()
+        try:
+            result = _update_now_locked(force_reannounce, trigger, allow_large)
+        except Exception as exc:
+            append_update_history({
+                "ok": False, "mode": f"{trigger}_update_failed",
+                "error": exc.public_message if isinstance(exc, RoutePolicyReviewRequired)
+                else public_error("Обновление маршрутов не выполнено."),
+            }, f"{trigger}_failed", revisions=revisions)
+            raise
+        # A concurrent edit cannot be attributed to this collection with certainty.
+        final = route_setting_revisions()
+        stable = {key: value for key, value in revisions.items() if final.get(key) == value}
+        append_update_history(result, trigger, revisions=stable)
+        return result
 
 
 def scheduled_route_update(interval_seconds: int | None = None) -> dict[str, Any]:
     if publication_is_paused():
         return {"ok": True, "mode": "publication_paused", "time": now_iso()}
-    with mutation_lease(MAINTENANCE_DIR):
+    with mutation_lease(MAINTENANCE_DIR), ROUTE_MUTATION_LOCK:
         if product_update_job_pending():
             raise MaintenanceBusy("update is queued")
+        if interval_seconds is not None:
+            route = read_runtime_settings()["route_auto_update"]
+            if route_schedule_status(route)["schedule_state"] != "due":
+                raise MaintenanceBusy("collection deferred")
+            if not gobgp_ready():
+                raise RuntimeError("GoBGP is not ready")
+            ROUTE_SCHEDULE.begin()
         try:
             refresh_service_candidates_if_due()
         except Exception:
@@ -4705,33 +4925,26 @@ def scheduled_route_update(interval_seconds: int | None = None) -> dict[str, Any
 
 
 async def auto_update_loop() -> None:
-    schedule_signature: tuple[bool, int] | None = None
-    next_run = time.monotonic()
     while True:
-        settings = await asyncio.to_thread(read_runtime_settings)
-        route_settings = settings["route_auto_update"]
-        enabled = bool(route_settings["enabled"])
-        interval_seconds = int(route_settings["interval_minutes"]) * 60
-        signature = (enabled, interval_seconds)
-        if signature != schedule_signature:
-            schedule_signature = signature
-            next_run = time.monotonic() + interval_seconds
-
-        if not enabled or publication_is_paused():
+        try:
+            settings = await asyncio.to_thread(read_runtime_settings)
+            route = settings["route_auto_update"]
+            interval_seconds = int(route["interval_minutes"]) * 60
+            status = await asyncio.to_thread(route_schedule_status, route)
+        except Exception as exc:
+            log_exception("route schedule unavailable", exc)
+            await asyncio.sleep(60)
+            continue
+        if status["schedule_state"] != "due":
             await asyncio.sleep(15)
             continue
-
-        remaining = next_run - time.monotonic()
-        if remaining > 0:
-            await asyncio.sleep(min(15, remaining))
-            continue
-
-        deferred = False
+        failed = False
         try:
             await asyncio.to_thread(scheduled_route_update, interval_seconds)
         except MaintenanceBusy:
-            deferred = True
+            pass
         except Exception as e:
+            failed = True
             log_exception("auto update loop failed", e)
             try:
                 with mutation_lease(MAINTENANCE_DIR):
@@ -4745,22 +4958,18 @@ async def auto_update_loop() -> None:
                             "auto_update": True,
                             "auto_update_ok": False,
                             "auto_update_interval_seconds": interval_seconds,
-                            "error": public_error("Автообновление маршрутов не выполнено."),
+                            "error": e.public_message if isinstance(e, RoutePolicyReviewRequired) else public_error("Автообновление маршрутов не выполнено."),
                             "time": now_iso(),
                         }
                     )
                     save_status(current_status)
-                    append_update_history(current_status, "auto_failed")
             except MaintenanceBusy:
-                deferred = True
+                pass
+            except Exception as exc:
+                log_exception("cannot save auto update failure", exc)
         finally:
-            latest_settings = await asyncio.to_thread(read_runtime_settings)
-            latest_route = latest_settings["route_auto_update"]
-            schedule_signature = (
-                bool(latest_route["enabled"]),
-                int(latest_route["interval_minutes"]) * 60,
-            )
-            next_run = time.monotonic() + (15 if deferred else schedule_signature[1])
+            ROUTE_SCHEDULE.finish(interval_seconds, failed=failed)
+        await asyncio.sleep(15)
 
 
 async def automatic_backup_loop() -> None:
@@ -4876,6 +5085,14 @@ async def gobgp_recovery_loop() -> None:
             log_exception("GoBGP recovery restore failed; retry scheduled", exc)
 
 
+async def restore_then_schedule() -> None:
+    try:
+        await startup_update_once()
+    except Exception as exc:
+        log_exception("startup route restore failed", exc)
+    await auto_update_loop()
+
+
 async def startup() -> None:
     ensure_sources_file()
     with JOBS_LOCK:
@@ -4884,13 +5101,12 @@ async def startup() -> None:
             write_jobs_state(jobs_state)
 
     for _ in range(30):
-        if gobgp_ready():
+        if await asyncio.to_thread(gobgp_ready):
             break
         await asyncio.sleep(1)
 
-    spawn_background_task(startup_update_once())
+    spawn_background_task(restore_then_schedule())
     spawn_background_task(gobgp_recovery_loop())
-    spawn_background_task(auto_update_loop())
     spawn_background_task(automatic_backup_loop())
 
 
@@ -4899,7 +5115,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "app": APP_NAME,
-        "gobgp_ready": gobgp_ready(),
+        "gobgp_ready": await asyncio.to_thread(gobgp_ready),
         "time": now_iso(),
     }
 
@@ -5050,34 +5266,58 @@ def route_freshness_status(
 
 
 @app.get("/api/update-history")
-async def api_update_history(_: str = Depends(require_auth)) -> JSONResponse:
+def api_update_history(_: str = Depends(require_auth)) -> JSONResponse:
+    history = read_update_history(100)
     return JSONResponse(
         {
             "ok": True,
-            "history": read_update_history(100),
-            "count": len(read_update_history(100)),
+            "history": history,
+            "count": len(history),
             "file": str(UPDATE_HISTORY_FILE),
             "time": now_iso(),
         }
     )
 
 
-def build_diagnostics_payload() -> dict[str, Any]:
-    advertised_routes = read_lines(ADVERTISED_FILE)
-    last_good_routes = read_lines(LAST_GOOD_FILE)
+_polls: dict[tuple[asyncio.AbstractEventLoop, str], asyncio.Task] = {}
+
+
+async def shared_poll(name, collect):
+    """Share only in-flight reads. A disconnect must not cancel another tab's request."""
+    key = (asyncio.get_running_loop(), name)
+    task = _polls.get(key)
+    if task is None or task.done():
+        async def run():
+            try:
+                return await collect()
+            finally:
+                _polls.pop(key, None)
+
+        task = asyncio.create_task(run())
+        _polls[key] = task
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    return await asyncio.shield(task)
+
+
+async def poll_readiness():
+    return await shared_poll("ready", lambda: asyncio.to_thread(collect_readiness_snapshot))
+
+
+def build_diagnostics_payload(*, detailed=True, readiness=None) -> dict[str, Any]:
+    check, advertised_routes, last_good_routes, status_data = readiness or collect_readiness_snapshot()
     sources = read_json(SOURCES_FILE, [])
-    status_data = read_json(STATUS_FILE, {})
     runtime_settings = read_runtime_settings()
     route_auto_update = runtime_settings["route_auto_update"]
     snapshot = read_json(LAST_GOOD_SNAPSHOT_FILE, {})
 
     diagnostics: dict[str, Any] = {
-        "ok": True,
+        "ok": check["gobgp_ready"] and check["rib_count"] is not None,
         "app": APP_NAME,
-        "time": now_iso(),
-        "gobgp_ready": gobgp_ready(),
-        "publication": publication_status(),
-        "gobgp_rib_count": None,
+        "time": check["time"],
+        "readiness": check,
+        "gobgp_ready": check["gobgp_ready"],
+        "publication": check["publication"],
+        "gobgp_rib_count": check["rib_count"],
         "gobgp_global": None,
         "gobgp_neighbor": None,
         "gobgp_neighbor_detail": None,
@@ -5145,47 +5385,48 @@ def build_diagnostics_payload() -> dict[str, Any]:
         ],
     }
 
-    try:
-        diagnostics["gobgp_rib_count"] = gobgp_rib_count()
-    except Exception as e:
-        log_exception("gobgp rib count failed in diagnostics", e)
-        diagnostics["ok"] = False
+    if check["rib_count"] is None:
         diagnostics["gobgp_rib_count_error"] = public_error("Не удалось прочитать GoBGP RIB.")
 
-    diagnostics["gobgp_global"] = gobgp_text(["gobgp", "global"])
-    diagnostics["gobgp_neighbor"] = gobgp_text(["gobgp", "neighbor"])
-    diagnostics["gobgp_neighbor_detail"] = gobgp_neighbor_detail()
+    if detailed and check["gobgp_ready"]:
+        try:
+            diagnostics["gobgp_global"] = gobgp_text(["gobgp", "global"])
+            diagnostics["gobgp_neighbor"] = gobgp_text(["gobgp", "neighbor"])
+            diagnostics["gobgp_neighbor_detail"] = gobgp_neighbor_detail()
+        except (OSError, subprocess.TimeoutExpired):
+            diagnostics["ok"] = False
+            diagnostics["detail_error"] = "Подробные данные GoBGP временно недоступны."
 
     return diagnostics
 
 
 @app.get("/api/diagnostics")
-async def api_diagnostics(_: str = Depends(require_auth)) -> JSONResponse:
-    return JSONResponse(build_diagnostics_payload())
+async def api_diagnostics(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
+    detailed = request.headers.get("x-the333-diagnostics") != "compact"
+
+    async def collect():
+        check = await poll_readiness()
+        return await asyncio.to_thread(build_diagnostics_payload, detailed=detailed, readiness=check)
+
+    return JSONResponse(await shared_poll(f"diagnostics:{detailed}", collect))
 
 
 @app.get("/api/runtime-settings")
 async def api_runtime_settings(_: str = Depends(require_auth)) -> JSONResponse:
-    return JSONResponse(runtime_settings_payload())
+    return JSONResponse(await asyncio.to_thread(runtime_settings_payload))
 
 
 @app.put("/api/runtime-settings")
 async def api_runtime_settings_update(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
     payload = await request.json()
     update_runtime_settings(payload)
-    return JSONResponse(runtime_settings_payload())
+    return JSONResponse(await asyncio.to_thread(runtime_settings_payload))
 
 
 @app.get("/api/diagnostics/bundle")
-async def api_diagnostics_bundle(_: str = Depends(require_auth)) -> StreamingResponse:
+def api_diagnostics_bundle(_: str = Depends(require_auth)) -> StreamingResponse:
     diagnostics = build_diagnostics_payload()
-    ready_payload = {
-        "ready": diagnostics.get("ok") is True and diagnostics.get("gobgp_ready") is True,
-        "app": APP_NAME,
-        "gobgp_ready": diagnostics.get("gobgp_ready"),
-        "gobgp_rib_count": diagnostics.get("gobgp_rib_count"),
-        "time": now_iso(),
-    }
+    ready_payload = {**diagnostics["readiness"], "gobgp_rib_count": diagnostics["gobgp_rib_count"]}
 
     bundle = io.BytesIO()
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -5222,7 +5463,7 @@ async def api_diagnostics_bundle(_: str = Depends(require_auth)) -> StreamingRes
     )
 
 
-def build_readiness_payload() -> tuple[dict[str, Any], int]:
+def collect_readiness_snapshot():
     advertised_routes = read_lines(ADVERTISED_FILE)
     last_good_routes = read_lines(LAST_GOOD_FILE)
     status_data = read_json(STATUS_FILE, {})
@@ -5289,13 +5530,18 @@ def build_readiness_payload() -> tuple[dict[str, Any], int]:
     if (pause_unconfirmed and len(errors) == 1 and publication["mode"] in {"paused", "unconfirmed"}
             and publication["peer_admin_state"] in {"up", "down"}):
         payload["failure_code"] = "bgp_pause_unconfirmed"
-    return payload, 200 if is_ready else 503
+    return payload, advertised_routes, last_good_routes, status_data
+
+
+def build_readiness_payload() -> tuple[dict[str, Any], int]:
+    payload = collect_readiness_snapshot()[0]
+    return payload, 200 if payload["ready"] else 503
 
 
 @app.get("/ready")
 async def ready(_: str = Depends(require_auth)) -> JSONResponse:
-    payload, status_code = build_readiness_payload()
-    return JSONResponse(payload, status_code=status_code)
+    payload = (await poll_readiness())[0]
+    return JSONResponse(payload, status_code=200 if payload["ready"] else 503)
 
 
 @app.get("/internal/ready")
@@ -5307,7 +5553,7 @@ async def internal_ready(request: Request) -> JSONResponse:
         or not secrets.compare_digest(provided, HOST_UPDATER_TOKEN)
     ):
         raise HTTPException(status_code=403, detail="access denied")
-    payload, status_code = build_readiness_payload()
+    payload, status_code = await asyncio.to_thread(build_readiness_payload)
     return JSONResponse(payload, status_code=status_code)
 
 
@@ -5528,13 +5774,12 @@ def set_source_enabled_and_update(
                 "name": name,
                 "enabled_requested": enabled,
                 "rolled_back": True,
-                "error": public_error("Источник сохранён обратно: обновление маршрутов не выполнено."),
+                "error": e.public_message if isinstance(e, RoutePolicyReviewRequired) else public_error("Источник сохранён обратно: обновление маршрутов не выполнено."),
                 "backup": str(backup_path) if backup_path else None,
                 "time": now_iso(),
             }
             save_status(result)
-            append_update_history(result, "source_toggle_failed")
-            return result, 409
+            return {**result, "detail": result["error"]}, 409
 
         return {
             "ok": True,
@@ -5609,11 +5854,14 @@ async def api_sources_restore(request: Request, _: str = Depends(require_auth)) 
 
 
 @app.get("/api/sources")
-async def api_get_sources(_: str = Depends(require_auth)) -> JSONResponse:
+def api_get_sources(_: str = Depends(require_auth)) -> JSONResponse:
+    sources = read_sources_config()
     return JSONResponse(
         {
             "ok": True,
-            "sources": read_sources_config(),
+            "sources": sources,
+            "freshness": {source["name"]: source_freshness(source["url"].strip())
+                          for source in sources if source.get("type") == "url" and source.get("url")},
             "time": now_iso(),
         }
     )
@@ -5639,7 +5887,7 @@ async def api_put_sources(request: Request, _: str = Depends(require_auth)) -> J
 
 
 @app.get("/status")
-async def status(_: str = Depends(require_auth)) -> JSONResponse:
+def status(_: str = Depends(require_auth)) -> JSONResponse:
     advertised_routes = read_lines(ADVERTISED_FILE)
     last_good_routes = read_lines(LAST_GOOD_FILE)
 
@@ -5658,7 +5906,7 @@ async def status(_: str = Depends(require_auth)) -> JSONResponse:
 
 
 @app.get("/status/full")
-async def status_full(_: str = Depends(require_auth)) -> JSONResponse:
+def status_full(_: str = Depends(require_auth)) -> JSONResponse:
     return JSONResponse(
         {
             "app": APP_NAME,
@@ -5694,7 +5942,8 @@ async def update(request: Request, _: str = Depends(require_auth)) -> JSONRespon
             "time": now_iso(),
         }
         save_status(result)
-        append_update_history(result, "manual_failed")
+        if isinstance(e, RoutePolicyReviewRequired) and e.reason in RoutePolicyReviewRequired.SOURCE_FAILURES:
+            return JSONResponse({**result, "detail": result["error"]}, status_code=409)
         return JSONResponse(result, status_code=500)
 
 
@@ -5890,17 +6139,17 @@ async def routes(_: str = Depends(require_auth)) -> str:
 
 
 @app.get("/gobgp/global", response_class=PlainTextResponse)
-async def gobgp_global(_: str = Depends(require_auth)) -> str:
+def gobgp_global(_: str = Depends(require_auth)) -> str:
     return gobgp_text(["gobgp", "global"])
 
 
 @app.get("/gobgp/neighbor", response_class=PlainTextResponse)
-async def gobgp_neighbor(_: str = Depends(require_auth)) -> str:
+def gobgp_neighbor(_: str = Depends(require_auth)) -> str:
     return gobgp_text(["gobgp", "neighbor"])
 
 
 @app.get("/gobgp/rib", response_class=PlainTextResponse)
-async def gobgp_rib(_: str = Depends(require_auth)) -> str:
+def gobgp_rib(_: str = Depends(require_auth)) -> str:
     return gobgp_text(["gobgp", "global", "rib", "-a", "ipv4"])
 
 
@@ -6604,8 +6853,9 @@ def read_server_resources():
         update_minimum = (max(configured_floor(os.getenv("UPDATE_MIN_FREE_BYTES", "0"),
                                               policy=os.getenv("UPDATE_STORAGE_POLICY", "")), filesystem_reserve(usage.total))
                           if UPDATE_STORAGE_ADAPTIVE else UPDATE_MIN_FREE_BYTES)
-        percent = round((usage.used / usage.total * 100), 1) if usage.total else None
-        free_percent = round((usage.free / usage.total * 100), 1) if usage.total else None
+        usable = usage.used + usage.free
+        percent = round(usage.used / usable * 100, 1) if usable else None
+        free_percent = round(usage.free / usable * 100, 1) if usable else None
         update_ready = usage.free >= update_minimum
         if usage.free < filesystem_reserve(usage.total) or (percent is not None and percent >= 95):
             pressure = "critical"
@@ -6619,6 +6869,7 @@ def read_server_resources():
             "total_bytes": usage.total,
             "used_bytes": usage.used,
             "free_bytes": usage.free,
+            "reserved_bytes": max(0, usage.total - usable),
             "used_percent": percent,
             "free_percent": free_percent,
             "pressure": pressure,
@@ -6657,7 +6908,7 @@ def read_server_resources():
 
 @app.get("/api/server-resources")
 async def api_server_resources(_: str = Depends(require_auth)):
-    return JSONResponse(read_server_resources())
+    return JSONResponse(await shared_poll("resources", lambda: asyncio.to_thread(read_server_resources)))
 
 
 SERVICE_BUILTIN_CATALOG_FILE = CONFIG_DIR / "service_catalog.builtin.json"
@@ -7764,6 +8015,7 @@ def fetch_v2fly_service_candidate_entries() -> tuple[list[dict[str, Any]], dict[
         payload, tree_provenance = fetch_remote_json(
             V2FLY_DLC_TREE_API_URL,
             timeout_seconds=SERVICE_CANDIDATE_DISCOVERY_TIMEOUT_SECONDS,
+            validate=lambda data: isinstance(data, dict) and isinstance(data.get("tree"), list) and bool(data["tree"]),
         )
         meta["provenance"] = tree_provenance
 
@@ -7800,6 +8052,7 @@ def fetch_v2fly_service_candidate_entries() -> tuple[list[dict[str, Any]], dict[
             payload, contents_provenance = fetch_remote_json(
                 V2FLY_DLC_DATA_API_URL,
                 timeout_seconds=SERVICE_CANDIDATE_DISCOVERY_TIMEOUT_SECONDS,
+                validate=lambda data: isinstance(data, list) and bool(data),
             )
             meta["fallback_provenance"] = contents_provenance
 
@@ -8722,7 +8975,8 @@ def lookup_service_dns(domain: str, deadline: float) -> tuple[set[str], dict[str
             if isinstance(e, socket.gaierror):
                 stat["resolve_error_code"] = e.errno
                 if e.errno in {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)}:
-                    no_address = e.errno == getattr(socket, "EAI_NODATA", None)
+                    # Some platforms expose identical codes for NONAME and NODATA.
+                    no_address = e.errno != socket.EAI_NONAME
                     stat["resolve_status"] = "no_ipv4" if no_address else "not_found"
                     stat["note"] = ("У домена нет IPv4-адресов; префикс не добавлен." if no_address
                                     else "DNS не вернул адрес для этого имени; префикс не добавлен.")
@@ -8927,11 +9181,7 @@ def collect_service_dns_domains(
                 collected.update(prefixes)
                 stat["domain_stats"].append(domain_stat)
             write_service_dns_cache(cache)
-    failed_without_cache = any(
-        item.get("resolve_status") in {"timeout", "budget_exceeded", "temporary_failure", "unavailable", "superseded"}
-        and not item.get("ips")
-        for item in stat["domain_stats"]
-    )
+    failed_without_cache = any(dns_failed_without_cache(item) for item in stat["domain_stats"])
     if failed_without_cache and not stat.get("error"):
         stat["error"] = "DNS-сбор не завершён, пригодного кеша нет. Применение неполного набора маршрутов заблокировано."
     stat["dns_checked_domain_count"] = len(pending)
@@ -9002,6 +9252,11 @@ def normalize_geosite_domain(value: str) -> str | None:
     return token
 
 
+def has_geosite_records(text: str) -> bool:
+    parsed = parse_geosite_plain_domains(text)
+    return bool(parsed["domains"] or parsed["includes"])
+
+
 def read_geosite_plain_text(provider: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     url = str(provider.get("url", "")).strip()
     local_path = str(provider.get("path", "")).strip()
@@ -9018,6 +9273,7 @@ def read_geosite_plain_text(provider: dict[str, Any]) -> tuple[str, dict[str, An
             text_value, provenance = fetch_remote_text(
                 url,
                 timeout_seconds=SERVICE_GEOSITE_HTTP_TIMEOUT_SECONDS,
+                validate=has_geosite_records,
             )
             meta.update({"bytes": provenance["bytes"], "provenance": provenance})
             return text_value, meta
@@ -9160,6 +9416,7 @@ def collect_geosite_plain_domains(
                 include_text, provenance = fetch_remote_text(
                     include_url,
                     timeout_seconds=SERVICE_GEOSITE_HTTP_TIMEOUT_SECONDS,
+                    validate=has_geosite_records,
                 )
                 include_meta["bytes"] = provenance["bytes"]
                 include_meta["provenance"] = provenance
@@ -9368,6 +9625,7 @@ def read_geoip_plain_text(provider: dict[str, Any]) -> tuple[str, dict[str, Any]
             text_value, provenance = fetch_remote_text(
                 url,
                 timeout_seconds=SERVICE_GEOIP_HTTP_TIMEOUT_SECONDS,
+                validate=lambda text: any(normalize_geoip_prefix_line(line) for line in text.splitlines()),
             )
             meta.update({"bytes": provenance["bytes"], "provenance": provenance})
             return text_value, meta
@@ -9533,6 +9791,11 @@ def collect_ipranges_json_provider(provider: dict[str, Any]) -> tuple[set[ipaddr
         payload, provenance = fetch_remote_json(
             url,
             timeout_seconds=SERVICE_GEOIP_HTTP_TIMEOUT_SECONDS,
+            validate=lambda data: (
+                isinstance(data, dict) and isinstance(data.get("prefixes"), list)
+                and any(isinstance(item, dict) and parse_prefix(str(item.get("ipv4Prefix", "")))
+                        for item in data["prefixes"])
+            ),
         )
         stat["source"].update(
             {
@@ -9546,10 +9809,7 @@ def collect_ipranges_json_provider(provider: dict[str, Any]) -> tuple[set[ipaddr
         stat["source"]["error"] = stat["error"]
         return set(), stat
 
-    prefixes = payload.get("prefixes") if isinstance(payload, dict) else None
-    if not isinstance(prefixes, list):
-        stat["error"] = "JSON payload must contain prefixes array"
-        return set(), stat
+    prefixes = payload["prefixes"]
 
     stat["sync_token"] = payload.get("syncToken")
     stat["creation_time"] = payload.get("creationTime")
@@ -9779,7 +10039,7 @@ def build_service_routes(enabled_only: bool = True) -> dict[str, Any]:
 
 
 @app.get("/api/services")
-async def api_services(_: str = Depends(require_auth)) -> JSONResponse:
+def api_services(_: str = Depends(require_auth)) -> JSONResponse:
     catalog = read_service_catalog()
     state = read_service_state()
     cache = read_json(SERVICE_CACHE_FILE, None)

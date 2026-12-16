@@ -103,6 +103,17 @@ class StorageRetentionTests(unittest.TestCase):
         self.assertEqual(self.docker.removed, [])
         self.assertTrue(all(a.exists() for a in archives))
 
+    def test_unmanaged_archives_are_measured_not_reclaimed(self):
+        archives = self.three_updates()
+        manual = self.retention.backups / "manual.tar.gz"
+        manual.write_bytes(b"abc")
+        (manual.parent / "link.tar.gz").symlink_to(manual)
+        (manual.parent / "folder.tar.gz").mkdir()
+        plan = self.retention.plan()
+        self.assertEqual(plan["unmanaged_archives"], {"count": 1, "logical_bytes": 3})
+        self.assertEqual(plan["archive_bytes"], archives[0].stat().st_size)
+        self.assertNotIn(manual.name, {row["name"] for row in plan["files"]})
+
     def test_apply_only_retires_recorded_old_snapshot_and_images(self):
         archives = self.three_updates()
         manual = self.retention.backups / "my-private-backup.tar.gz"
