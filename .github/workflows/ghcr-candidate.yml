@@ -78,7 +78,7 @@ jobs:
           build-args: |
             PRODUCT_VERSION=${{ steps.version.outputs.version }}
             VCS_REF=${{ github.sha }}
-            GOBGP_CORE_IMAGE_VERSION=4.9.0-r3
+            GOBGP_CORE_IMAGE_VERSION=4.9.0-r4
           cache-from: type=gha,scope=runtime-${{ matrix.service }}
           no-cache-filters: runtime
           cache-to: type=gha,mode=max,scope=runtime-${{ matrix.service }}
