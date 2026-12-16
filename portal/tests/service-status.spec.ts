@@ -171,11 +171,11 @@ test("module scope and data status remain independent on dashboard and catalog",
   await expect(page.locator(".service-catalog-panel")).not.toContainText("точный");
   await page.locator(".service-catalog-panel").screenshot({ path: testInfo.outputPath("service-status-desktop.png") });
 
-  await card("partial").getByRole("button", { name: /^Параметры / }).click();
+  await card("partial").getByRole("button", { name: "Параметры", exact: true }).click();
   const partial = page.getByRole("dialog", { name: "Параметры Неполный список" });
   await expect(partial).toContainText("Доменов: 100 из 150");
   await partial.getByRole("button", { name: "Закрыть параметры модуля" }).click();
-  await card("cached").getByRole("button", { name: /^Параметры / }).click();
+  await card("cached").getByRole("button", { name: "Параметры", exact: true }).click();
   const cached = page.getByRole("dialog", { name: "Параметры Резервный кэш" });
   await expect(cached.locator(".service-provider-data")).toContainText("01-10-2026");
   await expect(cached.locator(".service-details-data-status")).toContainText("16-10-2026");
@@ -197,7 +197,7 @@ test("preview shows its own providers and failure cannot masquerade as success",
   await page.goto("/");
   await page.locator(".nav-item").filter({ hasText: "Модули сервисов" }).click();
   const healthy = page.locator(".service-catalog-panel .service-compact-card").filter({ hasText: "Проверенный модуль" });
-  await healthy.getByRole("button", { name: /^Предпросмотр / }).click();
+  await healthy.getByRole("button", { name: "Предпросмотр", exact: true }).click();
   const modal = page.getByRole("dialog", { name: "Параметры Проверенный модуль" });
   await expect(modal).toContainText("preview-only-source");
   await expect(modal).not.toContainText("configured-provider");
@@ -206,7 +206,7 @@ test("preview shows its own providers and failure cannot masquerade as success",
   await expect(modal).toContainText("Предпросмотр, не применён");
   await expect(healthy.locator(".service-data-status")).toHaveText("проверен");
   fixture.failPreview();
-  await modal.getByRole("button", { name: /^Предпросмотр / }).click();
+  await modal.getByRole("button", { name: "Предпросмотр", exact: true }).click();
   await expect(modal.getByRole("alert")).toContainText("Проверка не завершена");
   await expect(modal.getByRole("alert")).toContainText("предыдущий результат");
   await modal.screenshot({ path: testInfo.outputPath("service-preview-failure.png") });

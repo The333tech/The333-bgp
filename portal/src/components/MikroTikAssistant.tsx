@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
+import { NetworkGlyph } from "./NetworkGlyph";
 import {
   IconAlertTriangle,
   IconCheck,
@@ -238,6 +239,20 @@ export function MikroTikAssistant({
           </div>
           <span className={`pill ${profile.tone}`}>{profile.title}</span>
         </div>
+        <dl className="setup-diagram" aria-label="План подключения">
+          <div>
+            <dt><NetworkGlyph kind="core" />GoBGP на VM</dt>
+            <dd>{isIpv4(serviceIp) ? serviceIp : "Нет IP"} · {isAsn(serviceAs) ? `AS ${serviceAs}` : "Нет ASN"}</dd>
+          </div>
+          <div>
+            <dt><NetworkGlyph kind="router" />MikroTik</dt>
+            <dd>{isIpv4(routerId) ? routerId : "Укажите IP"} · {isAsn(routerAs) ? `AS ${routerAs}` : "Укажите ASN"}</dd>
+          </div>
+          <div>
+            <dt><NetworkGlyph kind="processor" />{awgScenario ? "Шлюз AmneziaWG" : "Next-hop"}</dt>
+            <dd>{!awgScenario && gatewayMode === "received" ? "Из маршрута BGP" : isIpv4(gateway) ? gateway : "Укажите IP шлюза"}</dd>
+          </div>
+        </dl>
         <div className="mikrotik-risk-warning">
           <strong>ВНИМАНИЕ</strong>
           <span>Настройки BGP, routing, firewall и Containers могут лишить доступа к роутеру. Сделайте зашифрованный backup, сохраните его вне MikroTik и обеспечьте резервный доступ через MAC WinBox или консоль. Проект и автор не несут ответственности за конфигурацию оборудования пользователя.</span>
@@ -258,6 +273,7 @@ export function MikroTikAssistant({
           </div>
           <textarea
             className="mikrotik-preflight-input"
+            aria-label="Вывод проверки устройства MikroTik"
             value={preflight}
             onChange={(event) => { setPreflight(event.target.value); setTunnelConfirmed(false); }}
             placeholder="Вставьте вывод /system/resource/print и остальных read-only команд..."

@@ -238,3 +238,97 @@ test("peer sessions are distinct from daemon availability and do not change read
   await expect(facts).toContainText("BGP: пиры: нет данных");
   await expect(page.locator(".ops-status-card")).toContainText("GoBGP доступен");
 });
+
+test("the route map selects the failed stage and links to the relevant view", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 503, diagnosticsStatus: 200 });
+  await page.goto("/");
+  const map = page.getByLabel("Схема публикации маршрутов");
+  await expect(map.getByRole("button", { pressed: true })).toContainText("Сбор маршрутов");
+  await expect(map).toContainText("Сбор не выполнен");
+  await expect(page.locator(".ops-status-heading").first()).toContainText("Требует внимания");
+  await map.getByRole("button", { name: /Источники/ }).click();
+  await expect(map.getByRole("button", { pressed: true })).toContainText("Источники");
+  await map.getByRole("button", { name: "К источникам" }).click();
+  await expect(page.locator(".source-card")).toContainText("manual");
+  const help = page.getByRole("button", { name: "Справка: Предпросмотр источника manual" });
+  await help.press("Enter");
+  await expect(page.getByRole("tooltip")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await help.press("Escape");
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  for (const width of [1440, 1024, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.locator(".source-card").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
+  await page.getByRole("button", { name: "Дашборд", exact: true }).click();
+  await map.getByRole("button", { name: "К истории" }).click();
+  await expect(page.locator(".history-entry").first()).toBeVisible();
+});
+
+test("the route map distinguishes confirmed and uncertain pauses even without readiness", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 503, invalidReady: true, diagnosticsStatus: 200 });
+  let confirmed = false;
+  await context.route("**/backend/api/diagnostics", route => route.fulfill({ json: {
+    ok: true, gobgp_ready: true, gobgp_rib_count: 42, last_status: { apply: { advertised_count: 42 } },
+    publication: { mode: "paused", confirmed },
+    bgp_sessions: { available: true, configured: 1, enabled: 1, established: 1, disabled: 0, unknown: 0 },
+  } }));
+  await page.goto("/");
+  const map = page.getByLabel("Схема публикации маршрутов");
+  const facts = page.getByLabel("Ключевые показатели дашборда");
+  await expect(facts).toContainText("пауза не подтверждена");
+  await expect(facts).not.toContainText("синхронно");
+  await expect(map.getByRole("button", { name: /Пиры BGP/ })).toContainText("Не подтверждено");
+  await expect(map.locator(".atlas-stop-note")).toHaveCount(0);
+  confirmed = true;
+  await page.reload();
+  await expect(map).toContainText("Публикация приостановлена");
+  await expect(facts).toContainText("BGP: пауза");
+  await expect(page.locator(".published-stat")).toContainText("Пауза");
+  await expect(map.locator(".atlas-link.connected")).toHaveCount(0);
+});
+
+test("community commands require a valid enabled profile and the exact connection name", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 200, diagnosticsStatus: 200 });
+  const profiles = ["64512:1", "64512:2:1", "64512:3:1"].map((community, i) => ({
+    id: "p" + i, title: "Test " + i, community, enabled: i !== 1, sources: [], services: [],
+  }));
+  await context.route("**/backend/api/communities", route => route.fulfill({ json: {
+    ok: true, config: { profiles }, default_community: "64512:100",
+  } }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Комьюнити", exact: true }).click();
+  const panel = page.locator(".community-mikrotik-actions");
+  const copy = panel.getByRole("button", { name: "Скопировать команды" });
+  const commands = page.locator(".community-mikrotik-code");
+  await expect(page.getByText(/Исправьте Large Community/)).toBeVisible();
+  await expect(copy).toBeDisabled();
+  await panel.locator("select").selectOption("p1");
+  await expect(copy).toBeDisabled();
+  await panel.locator("select").selectOption("p2");
+  await expect(copy).toBeEnabled();
+  await panel.locator("input").fill("invalid connection");
+  await expect(copy).toBeDisabled();
+  await expect(commands).toHaveCount(0);
+  await panel.locator("input").fill("profile-A");
+  await expect(copy).toBeEnabled();
+  await expect(commands).toContainText('name="profile-A"');
+  await expect(commands).toContainText("64512:3:1");
+});
+
+test("the trend only uses successful collections and remains visible for unchanged counts", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 200, diagnosticsStatus: 200 });
+  await context.route("**/backend/api/update-history", route => route.fulfill({ json: {
+    ok: true, count: 3, history: [42, 500, 42].map((final_count, i) => ({
+      final_count, ok: i !== 1, trigger: "manual", time: new Date(i * 60000).toISOString(),
+    })),
+  } }));
+  await page.goto("/");
+  const trend = page.getByRole("img", { name: /Итоги последних сборов: 2.*Минимум: 42, максимум: 42/ });
+  await expect(trend).toBeVisible();
+  const points = await trend.locator("polyline").evaluate(line =>
+    Array.from((line as SVGPolylineElement).points, point => [point.x, point.y]));
+  expect(points).toHaveLength(2);
+  expect(points[0][0]).toBeLessThan(points[1][0]);
+  expect(points[0][1]).toBe(points[1][1]);
+});

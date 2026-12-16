@@ -1,9 +1,17 @@
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { createPortal } from "react-dom";
 import { bgpSessionView } from "./components/bgpStatusLogic";
+import { RouteMap } from "./components/RouteMap";
+import { RouteTrend } from "./components/RouteTrend";
+import { NetworkGlyph } from "./components/NetworkGlyph";
 import {
   IconApps,
+  IconArchive,
+  IconArrowUpRight,
+  IconClock,
+  IconLogout,
+  IconRouter,
   IconAlertTriangle,
   IconArrowsExchange,
   IconChevronDown,
@@ -70,6 +78,7 @@ import {
 } from "./components/serviceStatusLogic";
 import {
   buildMikroTikCommunityFilterCommands,
+  isLargeCommunity,
   isRouterOsObjectName,
 } from "./components/mikrotikAssistantLogic";
 
@@ -93,12 +102,23 @@ function bgpAvailable(data: PortalData): boolean | undefined {
   return data.ready?.gobgp_ready ?? data.diagnostics?.gobgp_ready;
 }
 
-function bgpLabel(data: PortalData): string {
-  return bgpSessionView(bgpAvailable(data), data.ready?.publication?.mode === "paused", data.diagnostics?.bgp_sessions).label;
+function publicationState(data: PortalData) {
+  const state = data.ready?.publication ?? data.diagnostics?.publication;
+  if (!state || state.mode === "publishing") return "publishing";
+  return state.mode === "paused" && state.confirmed ? "paused" : "uncertain";
 }
 
-function bgpTone(data: PortalData): "ok" | "warn" {
-  return bgpSessionView(bgpAvailable(data), data.ready?.publication?.mode === "paused", data.diagnostics?.bgp_sessions).healthy ? "ok" : "warn";
+function bgpView(data: PortalData) {
+  const state = publicationState(data);
+  if (state === "uncertain") return { label: "пауза не подтверждена", healthy: false };
+  return bgpSessionView(bgpAvailable(data), state === "paused", data.diagnostics?.bgp_sessions);
+}
+
+function publishedTotal(data: PortalData) {
+  const state = publicationState(data);
+  if (state === "paused") return "Пауза";
+  if (state === "uncertain") return "—";
+  return data.ready?.advertised_count?.toLocaleString("ru-RU") ?? "—";
 }
 
 type ServiceCatalogItem = {
@@ -532,7 +552,7 @@ const navItems: Array<{ id: ActivePage; title: string; icon: React.ReactNode }> 
   { id: "routes", title: "Маршруты", icon: <IconRoute {...iconProps} /> },
   { id: "communities", title: "Комьюнити", icon: <IconShieldCheck {...iconProps} /> },
   { id: "diagnostics", title: "Подключения", icon: <IconStethoscope {...iconProps} /> },
-  { id: "mikrotik", title: "Для MikroTik", icon: <IconRoute {...iconProps} /> },
+  { id: "mikrotik", title: "Для MikroTik", icon: <IconRouter {...iconProps} /> },
   { id: "history", title: "История", icon: <IconHistory {...iconProps} /> }
 ];
 
@@ -698,6 +718,10 @@ function formatRuUnit(value: number, one: string, few: string, many: string): st
   }
 
   return `${rounded} ${unit}`;
+}
+
+function routeCountLabel(value: number | null): string {
+  return value == null ? "—" : formatRuUnit(value, "маршрут", "маршрута", "маршрутов");
 }
 
 function formatCount(value: number | null | undefined): string {
@@ -1046,15 +1070,6 @@ const COMMUNITY_APPLY_HELP = `Применить Community-профили:
 4. MikroTik получает изменения через BGP.`;
 
 
-const ADVERTISED_ROUTES_HELP = `Опубликовано маршрутов:
-Количество маршрутов, которые The333-BGP считает текущими и готовыми к отдаче в MikroTik.`;
-
-const GOBGP_RIB_HELP = `GoBGP RIB:
-Количество маршрутов, реально загруженных внутри GoBGP. В норме должно совпадать с опубликованными маршрутами.`;
-
-const SOURCES_HELP = `Источники маршрутов:
-Готовые IP/CIDR-списки из sources.json. Это могут быть URL-источники и ручные static CIDR.`;
-
 const HISTORY_HELP = `История:
 Количество записей в update_history.jsonl. Там фиксируются запуски, ручные обновления, автообновления и ошибки.`;
 
@@ -1070,6 +1085,7 @@ function InfoTip({
   className?: string;
 }) {
   const markRef = useRef<HTMLSpanElement | null>(null);
+  const tooltipId = useId();
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
@@ -1191,6 +1207,9 @@ function InfoTip({
       <span
         ref={markRef}
         className={`info-tip ${className} ${pinned ? "pinned" : ""}`}
+        role="button"
+        aria-describedby={open ? tooltipId : undefined}
+        aria-pressed={pinned}
         tabIndex={0}
         aria-label={label}
         onMouseEnter={showHover}
@@ -1210,6 +1229,7 @@ function InfoTip({
       {open && createPortal(
         <div
           ref={tooltipRef}
+          id={tooltipId}
           className={`the333-tooltip-portal ${pinned ? "pinned" : ""}`}
           role="tooltip"
           style={{
@@ -1243,15 +1263,17 @@ function HelpButton({
   type?: "button" | "submit";
 }) {
   return (
-    <button
-      className={`${className} help-button`}
-      disabled={disabled}
-      onClick={onClick}
-      type={type}
-    >
-      <span className="help-button-label">{children}</span>
-      <InfoTip label={helpLabel} text={helpText} />
-    </button>
+    <span className="help-control">
+      <button
+        className={`${className} help-button`}
+        disabled={disabled}
+        onClick={onClick}
+        type={type}
+      >
+        <span className="help-button-label">{children}</span>
+      </button>
+      <InfoTip label={`Справка: ${helpLabel}`} text={helpText} />
+    </span>
   );
 }
 
@@ -1427,6 +1449,10 @@ function IconActionButton({
   );
 }
 
+function Brand() {
+  return <div className="network-brand"><IconSatellite size={26} stroke={1.8} /><b>The333</b><span>BGP</span></div>;
+}
+
 function LoginScreen({
   onLogin,
   error
@@ -1439,25 +1465,17 @@ function LoginScreen({
   const [submitting, setSubmitting] = useState(false);
 
   return (
-    <div className="app">
+    <main className="sign-in">
       <motion.div
         className="login-card"
         initial={{ opacity: 0, y: 18, scale: 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.38 }}
       >
-        <div className="brand" style={{ marginBottom: 28 }}>
-          <div className="brand-title">
-            <IconSatellite className="brand-satellite" size={28} stroke={1.75} />
-            <span>The333</span><span className="brand-subtitle">· BGP</span>
-          </div>
-        </div>
-
+        <Brand />
+        <div className="login-device"><NetworkGlyph kind="core" /></div>
         <h1>Вход в портал</h1>
-        <p>
-          Введи пароль администратора The333-BGP. Технический пользователь один:
-          <code> admin</code>. После входа портал использует защищённую серверную сессию.
-        </p>
+        <p>Администратор The333-BGP</p>
 
         <form
           onSubmit={async (event) => {
@@ -1472,8 +1490,8 @@ function LoginScreen({
           }}
         >
           <div className="field">
-            <label>Пароль портала</label>
-            <input
+            <label htmlFor="portal-password">Пароль портала</label>
+            <input id="portal-password"
               type="password"
               value={password}
               autoComplete="current-password"
@@ -1490,9 +1508,8 @@ function LoginScreen({
         </form>
 
         <div className="footer-note">
-          Забыл пароль? Сбрось его через <code>scripts/the333bgp.sh set-password</code> на VM.
           <button className="inline-link-button" type="button" onClick={() => setShowRecovery(true)}>
-            Показать команды
+            Забыли пароль? Показать команды
           </button>
         </div>
       </motion.div>
@@ -1516,7 +1533,7 @@ function LoginScreen({
                 <h2>Восстановление пароля</h2>
                 <div className="panel-subtitle">Команды выполняются на VM по SSH.</div>
               </div>
-              <button className="icon-button" onClick={() => setShowRecovery(false)}>×</button>
+              <button type="button" className="icon-button" aria-label="Закрыть восстановление доступа" title="Закрыть" onClick={() => setShowRecovery(false)}><IconX size={18} /></button>
             </div>
             <pre className="code-snippet">{`cd /opt/the333-bgp
 ./scripts/the333bgp.sh set-password`}</pre>
@@ -1527,7 +1544,7 @@ function LoginScreen({
           </motion.div>
         </motion.div>
       )}
-    </div>
+    </main>
   );
 }
 
@@ -1569,7 +1586,7 @@ function TimeSettingsModal({
               Формат портала: HH:MM, DD-MM-YYYY
             </div>
           </div>
-          <button className="icon-button" onClick={onClose}>×</button>
+          <button type="button" className="icon-button" aria-label="Закрыть настройки времени" title="Закрыть" onClick={onClose}><IconX size={18} /></button>
         </div>
 
         <div className="field">
@@ -1698,7 +1715,7 @@ function RouteAutoUpdateModal({
               ? routeScheduleLabel((current ?? settings)!.route_auto_update)
               : "Проверка расписания…"}</div>
           </div>
-          <button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть настройки">×</button>
+          <button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть настройки" title="Закрыть"><IconX size={18} /></button>
         </div>
 
         <label className="settings-toggle-row">
@@ -1957,7 +1974,7 @@ function BackupModal({
               Архивируется пользовательское состояние: data/ и config/. Секреты .env, Docker images и код приложения не попадают в архив.
             </div>
           </div>
-          <button className="icon-button" onClick={onClose}>×</button>
+          <button type="button" className="icon-button" aria-label="Закрыть бэкапы" title="Закрыть" onClick={onClose}><IconX size={18} /></button>
         </div>
 
         <div className="backup-meta-grid">
@@ -1971,7 +1988,7 @@ function BackupModal({
           </div>
           <div>
             <span>Проверка изменений</span>
-            <strong>каждые {payload?.automatic_backup?.interval_days ?? "—"} дн.</strong>
+            <strong>{payload?.automatic_backup?.interval_days === 1 ? "ежедневно" : `раз в ${payload?.automatic_backup?.interval_days ?? "—"} дн.`}</strong>
           </div>
           <div>
             <span>Метод</span>
@@ -2024,7 +2041,7 @@ function BackupModal({
                     </span>
                   </div>
                   <div className="backup-row-meta">
-                    <span>{backup.files_count ?? "—"} файлов</span>
+                    <span>{backup.files_count == null ? "—" : formatRuUnit(backup.files_count, "файл", "файла", "файлов")}</span>
                     <small>data {backup.data_files_count ?? "—"} · config {backup.config_files_count ?? "—"}</small>
                   </div>
                 </button>
@@ -2036,12 +2053,12 @@ function BackupModal({
             <div className="backup-panel-head">
               <div>
                 <h3>Откат</h3>
-                <p>Перед восстановлением система автоматически создаёт safety-бэкап текущего состояния.</p>
+                <p>Перед восстановлением система сохранит копию текущего состояния.</p>
               </div>
               {selectedBackup && (
                 <div className="backup-panel-actions">
                   <button className="ghost-button" type="button" onClick={() => downloadBackup(selectedBackup)} disabled={Boolean(busy)}>
-                    Скачать zip
+                    <IconDownload size={15} /> Скачать ZIP
                   </button>
                   <button className="danger-button backup-delete-button" type="button" onClick={() => deleteBackup(selectedBackup)} disabled={Boolean(activeJob || busy)}>
                     Удалить
@@ -2179,10 +2196,8 @@ function MetricCard({
       <motion.button
         className="metric-card metric-card-button"
         type="button"
-        aria-label={ariaLabel ?? label}
+        title={ariaLabel}
         onClick={onClick}
-        whileHover={{ y: -3 }}
-        transition={{ duration: 0.16 }}
       >
         {content}
       </motion.button>
@@ -2190,13 +2205,9 @@ function MetricCard({
   }
 
   return (
-    <motion.div
-      className="metric-card"
-      whileHover={{ y: -3 }}
-      transition={{ duration: 0.16 }}
-    >
+    <div className="metric-card">
       {content}
-    </motion.div>
+    </div>
   );
 }
 
@@ -2270,12 +2281,17 @@ function routeValue(value: number | null | undefined): string | number {
   return typeof value === "number" ? value : "—";
 }
 
-function Dashboard({ data }: { data: PortalData }) {
+function Dashboard({ data, navigate }: { data: PortalData; navigate: (target: ActivePage) => void }) {
   const ready = data.ready;
   const diagnostics = data.diagnostics as DashboardDiagnostics | null;
   const latestEvent = data.history?.history.slice(-1)[0] ?? null;
   const portalEvents = buildPortalEvents(data);
-  const latestPortalEvent = portalEvents[0] ?? null;
+  const publication = publicationState(data);
+  const paused = publication === "paused";
+  const uncertain = publication === "uncertain";
+  const peer = bgpView(data);
+  const peerTone = peer.healthy ? "ok" : "warn";
+  const schedule = data.runtimeSettings?.route_auto_update;
   const recentEvents = portalEvents.slice(0, 6);
   const lastStatus = diagnostics?.last_status;
   const services = data.services;
@@ -2287,17 +2303,19 @@ function Dashboard({ data }: { data: PortalData }) {
     (latestEvent ? historyRouteSetLabel(latestEvent) : null) ||
     lastStatus?.meta?.group_stats?.find((group) => group.selected_source)?.selected_source ||
     "—";
-  const publishedCount = ready?.advertised_count ?? lastStatus?.apply?.advertised_count;
+  const publishedCount = ready?.advertised_count;
   const baseUpdateCount = latestEvent?.final_count ?? lastStatus?.prefix_summary?.count;
   const ribCount = diagnostics?.gobgp_rib_count ?? ready?.rib_count;
   const lastGoodCount = ready?.last_good_count ?? diagnostics?.last_good_routes_summary?.count;
   const enabledSourceCount = countEnabledSources(data);
   const totalSourceCount = data.sources?.sources.length ?? diagnostics?.sources_count ?? null;
-  const routeMismatch =
-    ready?.publication?.mode !== "paused" &&
-    typeof publishedCount === "number" &&
-    typeof ribCount === "number" &&
-    publishedCount !== ribCount;
+  const bgpReady = bgpAvailable(data);
+  const ribKnown = bgpReady === true && publication === "publishing" &&
+    typeof publishedCount === "number" && typeof ribCount === "number";
+  const routeMismatch = ribKnown && publishedCount !== ribCount;
+  const ribText = paused ? "пауза" : !ribKnown ? "нет данных" : routeMismatch ? "расхождение" : "синхронно";
+  const ribDetail = paused ? "публикация приостановлена" : uncertain ? "пауза не подтверждена" :
+    !ribKnown ? "недостаточно данных для сверки" : routeMismatch ? `${publishedCount} / ${ribCount}` : "количество маршрутов совпадает";
   const serviceRoutes = servicesCache ?? lastStatus?.meta?.service_routes;
   const serviceStats = servicesRuntimeStats.length > 0 ? servicesRuntimeStats : serviceRoutes?.service_stats ?? [];
   const moduleRoutesCount = serviceRoutes?.final_count;
@@ -2324,9 +2342,6 @@ function Dashboard({ data }: { data: PortalData }) {
     ? serviceCatalog.length || servicesCache?.services_count || 0
     : serviceRoutes?.services_count ?? (serviceStats.length || "—");
   const backendOk = ready !== null || diagnostics?.ok === true;
-  const bgpReady = bgpAvailable(data);
-  const ribKnown = typeof publishedCount === "number" && typeof ribCount === "number";
-  const healthOk = ready?.ready === true && !routeMismatch;
   const lastUpdateOk = latestEvent ? latestEvent.ok : lastStatus?.ok;
   const disk = data.serverResources?.disk;
   const diskTone: DashboardStatusItem["tone"] =
@@ -2364,9 +2379,9 @@ gobgp_ready=${String(ready?.gobgp_ready ?? "нет данных")}
     },
     {
       label: "Пиры BGP",
-      detail: bgpLabel(data),
-      tone: bgpTone(data),
-      help: bgpTone(data) === "ok" ? undefined : `Соединения с роутерами проверяются отдельно от процесса GoBGP.
+      detail: peer.label,
+      tone: peerTone,
+      help: peerTone === "ok" ? undefined : `Соединения с роутерами проверяются отдельно от процесса GoBGP.
 Источник данных: /backend/api/diagnostics, bgp_sessions.
 
 Проверьте включённые пиры, их адреса, ASN и состояние established в разделе «Подключения».
@@ -2375,8 +2390,8 @@ gobgp_ready=${String(ready?.gobgp_ready ?? "нет данных")}
     },
     {
       label: "RIB и опубликованные",
-      detail: ready?.publication?.mode === "paused" ? "публикация приостановлена" : !ribKnown ? "недостаточно данных для сверки" : routeMismatch ? `${routeValue(publishedCount)} / ${routeValue(ribCount)}` : "количество маршрутов совпадает",
-      tone: ready?.publication?.mode === "paused" || !ribKnown ? "warn" : routeMismatch ? "bad" : "ok",
+      detail: ribDetail,
+      tone: !ribKnown ? "warn" : routeMismatch ? "bad" : "ok",
       help: routeMismatch ? `RIB и опубликованные маршруты:
 Источник данных: /backend/ready
 advertised_count=${routeValue(publishedCount)}
@@ -2555,14 +2570,14 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
     },
     {
       key: "bgp",
-      tone: bgpTone(data),
-      text: `BGP: ${bgpLabel(data)}`,
+      tone: peerTone,
+      text: `BGP: ${peer.label}`,
       help: bgpReady === true ? undefined : bgpStatusHelp
     },
     {
       key: "rib",
-      tone: !ribKnown || ready?.publication?.mode === "paused" ? "warn" : routeMismatch ? "bad" : "ok",
-      text: `RIB: ${!ribKnown ? "нет данных" : ready?.publication?.mode === "paused" ? "пауза" : routeMismatch ? "расхождение" : "синхронно"}`,
+      tone: !ribKnown ? "warn" : routeMismatch ? "bad" : "ok",
+      text: `RIB: ${ribText}`,
       help: routeMismatch ? ribStatusHelp : undefined
     },
     {
@@ -2580,7 +2595,7 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.26 }}
     >
-      <section className={`ops-hero-card ${healthOk ? "ok" : "warn"}`}>
+      <section className="ops-hero-card">
         <div className="ops-hero-facts" aria-label="Ключевые показатели дашборда">
           {heroFactItems.map((item) => (
             item.help ? (
@@ -2602,45 +2617,47 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
         </div>
       </section>
 
-
-      <div className="ops-metrics-grid">
-        <MetricCard
-          label="Опубликовано"
-          value={routeValue(publishedCount)}
-          note="активный набор"
-          tone={routeMismatch ? "warn" : "ok"}
-          help={ADVERTISED_ROUTES_HELP}
-        />
-        <MetricCard
-          label="GoBGP RIB"
-          value={routeValue(ribCount)}
-          note={routeMismatch ? "не совпадает" : "совпадает"}
-          tone={routeMismatch ? "bad" : "blue"}
-          help={GOBGP_RIB_HELP}
-        />
-        <MetricCard
-          label="Последний удачный"
-          value={routeValue(lastGoodCount)}
-          note="последний хороший набор"
-        />
-        <MetricCard
-          label="Источники маршрутов"
-          value={`${enabledSourceCount}/${totalSourceCount ?? "—"}`}
-          note="включено"
-          help={SOURCES_HELP}
-        />
-        <MetricCard
-          label="Модули сервисов"
-          value={`${activeModuleCount}/${totalModuleCount}`}
-          note="активный каталог"
-          tone={moduleDataTone}
-        />
-        <MetricCard
-          label="Последние события"
-          value={portalEvents.length}
-          note={latestPortalEvent ? `последнее: ${formatDate(latestPortalEvent.time ?? undefined)}` : "история пуста"}
-          tone={latestPortalEvent?.tone === "bad" ? "bad" : "blue"}
-        />
+      <div className="overview">
+        <button className="published-stat" type="button" onClick={() => navigate("history")} title={HISTORY_HELP}>
+          <span>Опубликовано <IconArrowUpRight size={17} /></span>
+          <strong>{publishedTotal(data)}</strong>
+          <span className="route-delta">
+            {latestEvent?.ok && latestEvent.added != null && latestEvent.deleted != null
+              ? <><b className="ok">+{latestEvent.added}</b><b className="bad">−{latestEvent.deleted}</b>за сбор</>
+              : latestEvent?.ok === false ? "Последний сбор не выполнен" : "Нет данных об изменениях"}
+          </span>
+          <RouteTrend records={data.history?.history ?? []} />
+          <small>{latestEvent?.time ? `Сбор: ${formatDate(latestEvent.time)}` : "История сборов"}</small>
+        </button>
+        <RouteMap navigate={navigate} paused={paused}
+          summary={schedule ? routeScheduleLabel(schedule) : "Расписание недоступно"}
+          items={[
+            { kind: "source", title: "Источники", value: data.sources ? `${enabledSourceCount} / ${totalSourceCount}` : "—",
+              tone: !data.sources ? "unknown" : enabledSourceCount > 0 ? "ok" : "warn",
+              detail: data.sources ? `Включено источников: ${enabledSourceCount}. В расчёт входят списки по URL и ручные записи.` : "Список источников недоступен.",
+              target: "sources", link: "К источникам" },
+            { kind: "processor", title: "Сбор маршрутов", value: lastGoodCount?.toLocaleString("ru-RU") ?? "—",
+              tone: lastUpdateOk === false ? "bad" : !lastUpdateOk || lastGoodCount == null ? "unknown" : routeFreshness?.status === "stale" ? "warn" : moduleDataTone,
+              detail: lastUpdateOk === false ? (lastGoodCount == null ? "Сбор не выполнен." : "Сбор не выполнен. Показан последний удачный набор.") :
+                routeFreshness?.status === "stale" ? "Последний удачный набор устарел." :
+                !lastUpdateOk || lastGoodCount == null ? "Нет данных о последнем успешном сборе." :
+                moduleDataIssues.length > 0 ? `Модули с замечаниями: ${moduleDataIssues.length}. Проверьте результаты сбора.` :
+                `Последний удачный набор. Активные модули: ${services ? activeModuleCount : "—"}/${totalModuleCount}.`,
+              target: lastUpdateOk === false ? "history" : "services", link: lastUpdateOk === false ? "К истории" : "К модулям" },
+            { kind: "core", title: "GoBGP RIB", value: ribCount?.toLocaleString("ru-RU") ?? "—",
+              tone: bgpReady === false || routeMismatch ? "bad" : paused || uncertain ? "warn" : !ribKnown ? "unknown" : "ok",
+              detail: bgpReady === false ? "GoBGP недоступен." : paused ? "Публикация остановлена." :
+                uncertain ? "Остановка пиров не подтверждена. Проверьте состояние BGP." :
+                routeMismatch ? `Число маршрутов в таблице не совпадает с опубликованным: ${publishedCount}.` :
+                !ribKnown ? "Недостаточно данных для сверки." : "Количество маршрутов в таблице совпадает с опубликованным набором.",
+              target: "routes", link: "К маршрутам" },
+            { kind: "router", title: "Пиры BGP", value: paused ? "Пауза" : uncertain ? "Не подтверждено" : peer.label.replace(/^пиры: /, ""),
+              tone: uncertain ? "bad" : paused ? "warn" : bgpReady === false ? "bad" :
+                !bgpReady || !diagnostics?.bgp_sessions?.available ? "unknown" : peerTone,
+              detail: paused ? "Публикация остановлена." : peer.healthy
+                ? "Соединения установлены. Приём маршрутов проверяется на стороне роутеров." : `Состояние: ${peer.label}. Проверьте подключения.`,
+              target: "diagnostics", link: "К подключениям" },
+          ]} />
       </div>
 
       <div className="ops-grid">
@@ -2657,31 +2674,13 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
             </span>
           </div>
 
-          <div className="ops-status-sections">
-            <div className="ops-status-section">
-              <div className="ops-status-heading">
-                <span>В рабочем режиме</span>
-                <strong>{workingStatusItems.length}</strong>
-              </div>
-              <div className="ops-attention-list">
-                {workingStatusItems.map((item) => (
-                  <span className={`ops-attention-row ${item.tone}`} key={item.label}>
-                    <span className="ops-attention-dot" aria-hidden="true" />
-                    <span className="ops-attention-main">
-                      <strong>{item.label}</strong>
-                      <span className="ops-attention-detail">{item.detail}</span>
-                    </span>
-                  </span>
-                ))}
-              </div>
-            </div>
-
-            <div className="ops-status-section">
-              <div className="ops-status-heading warn">
-                <span>Требует внимания</span>
-                <strong>{attentionIssueCount}</strong>
-              </div>
-              {attentionStatusItems.length > 0 ? (
+          <div className="ops-status-sections" tabIndex={0} role="region" aria-label="Проверки системы">
+            {attentionStatusItems.length > 0 && (
+              <div className="ops-status-section">
+                <div className="ops-status-heading warn">
+                  <span>Требует внимания</span>
+                  <strong>{attentionIssueCount}</strong>
+                </div>
                 <div className="ops-attention-list">
                   {attentionStatusItems.map((item) => (
                     item.help ? (
@@ -2711,9 +2710,24 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
                     )
                   ))}
                 </div>
-              ) : (
-                <div className="ops-status-empty">Нет пунктов, требующих реакции.</div>
-              )}
+              </div>
+            )}
+            <div className="ops-status-section">
+              <div className="ops-status-heading">
+                <span>В рабочем режиме</span>
+                <strong>{workingStatusItems.length}</strong>
+              </div>
+              <div className="ops-attention-list">
+                {workingStatusItems.map((item) => (
+                  <span className={`ops-attention-row ${item.tone}`} key={item.label}>
+                    <span className="ops-attention-dot" aria-hidden="true" />
+                    <span className="ops-attention-main">
+                      <strong>{item.label}</strong>
+                      <span className="ops-attention-detail">{item.detail}</span>
+                    </span>
+                  </span>
+                ))}
+              </div>
             </div>
           </div>
         </section>
@@ -2726,18 +2740,21 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
             </span>
           </div>
 
-          <div className="ops-module-list scroll-list">
-            {activeServices.length > 0 ? activeServices.map((service) => (
-              <div className="ops-module-row" key={service.id ?? service.title}>
-                <div>
-                  <strong>{service.title ?? service.id ?? "Модуль"}</strong>
-                  <span>{service.id ?? "—"}</span>
+          <div className="ops-module-list scroll-list" tabIndex={0} role="region" aria-label="Список активных модулей">
+            {activeServices.length > 0 ? activeServices.map((service) => {
+              const status = serviceDataStatus(service);
+              return (
+                <div className="ops-module-row" key={service.id ?? service.title}>
+                  <div>
+                    <strong>{service.title ?? service.id ?? "Модуль"}</strong>
+                    <span>{service.id ?? "—"}</span>
+                  </div>
+                  <span className={`pill tiny ${status.tone}`} title={status.text}>
+                    {status.kind === "checked" ? routeCountLabel(serviceRouteCount(service)) : status.label}
+                  </span>
                 </div>
-                <span className={`pill tiny ${serviceDataStatus(service).tone}`} title={serviceDataStatus(service).text}>
-                  {serviceDataStatus(service).kind === "checked" ? `${serviceRouteCount(service)} маршрутов` : serviceDataStatus(service).label}
-                </span>
-              </div>
-            )) : (
+              );
+            }) : (
               <div className="empty-state">Нет данных по активным модулям сервисов.</div>
             )}
           </div>
@@ -2770,7 +2787,7 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
             </span>
           </div>
 
-          <div className="ops-update-list">
+          <div className="ops-update-list" tabIndex={0} role="region" aria-label="Результат сбора">
             <div className="ops-update-row">
               <span>Время</span>
               <strong>{formatDate(latestEvent?.time ?? lastStatus?.updated_at ?? lastStatus?.time)}</strong>
@@ -2809,21 +2826,16 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
         <section className="panel-card compact-panel ops-card ops-events-card">
           <div className="panel-title">
             <h2>Последние события</h2>
-            <span className="pill">{portalEvents.length} событий</span>
+            <span className="pill">{formatRuUnit(portalEvents.length, "событие", "события", "событий")}</span>
           </div>
 
-          <div className="list scroll-list ops-events-list">
+          <div className="list scroll-list ops-events-list" tabIndex={0} role="region" aria-label="Журнал последних событий">
             {recentEvents.map((item) => (
                 <div className={`service-job-row ${item.tone}`} key={item.id}>
                   <div className="service-job-main">
                   <strong>{item.title}</strong>
                   <span>{item.subtitle}</span>
                 </div>
-
-                <div className="service-job-progress" aria-hidden="true">
-                  <span style={{ width: item.tone === "warn" ? "64%" : "100%" }} />
-                </div>
-
                 <div className="service-job-meta">
                   <span className={`pill tiny ${item.tone}`}>{item.statusLabel}</span>
                   <span>{item.summary}</span>
@@ -3105,39 +3117,32 @@ function SourcesPage({
 
             return (
               <article className={`source-card ${source.enabled ? "selected enabled" : ""}`} key={source.name}>
-                <div className="source-card-top">
-                  <div className={`source-state-button ${source.enabled ? "enabled" : ""}`}>
-                    <IconCheck size={15} stroke={2.2} />
-                    <span>{source.enabled ? "Включено" : "Выключено"}</span>
+                <div className="source-card-main">
+                  <div className="source-card-title-row">
+                    <div>
+                      <div className="table-main">{source.name}</div>
+                      <div className="table-sub">{localizeSourceDescription(source.description)}</div>
+                    </div>
                   </div>
-
-                  <div className="source-card-main">
-                    <div className="source-card-title-row">
-                      <div>
-                        <div className="table-main">{source.name}</div>
-                        <div className="table-sub">{localizeSourceDescription(source.description)}</div>
-                      </div>
-                    </div>
-                    <div className="source-meta-row">
-                      <InfoTip
-                        className="source-badge-tip"
-                        label={`Статус источника ${source.name}`}
-                        text={sourceStatusHelp(source)}
-                      >
-                        <span className={`source-meta-pill status ${source.enabled ? "enabled" : "disabled"}`}>
-                          {source.enabled ? <IconCheck size={13} stroke={2.2} /> : <IconX size={13} stroke={2.2} />}
-                          <span>{source.enabled ? "включён" : "выключен"}</span>
-                        </span>
-                      </InfoTip>
-                      <span className={`source-meta-pill type ${sourceTypeClass(source.type)}`}>
-                        {sourceTypeLabel(source.type)}
+                  <div className="source-meta-row">
+                    <InfoTip
+                      className="source-badge-tip"
+                      label={`${source.enabled ? "Включён" : "Выключен"}: ${source.name}`}
+                      text={sourceStatusHelp(source)}
+                    >
+                      <span className={`source-meta-pill status ${source.enabled ? "enabled" : "disabled"}`}>
+                        {source.enabled ? <IconCheck size={13} stroke={2.2} /> : <IconX size={13} stroke={2.2} />}
+                        <span>{source.enabled ? "включён" : "выключен"}</span>
                       </span>
-                      <InfoTip
-                        className="source-badge-tip"
-                        label={`Как обрабатывается источник ${source.name}`}
-                        text={sourceMetaHelp(source)}
-                      />
-                    </div>
+                    </InfoTip>
+                    <span className={`source-meta-pill type ${sourceTypeClass(source.type)}`}>
+                      {sourceTypeLabel(source.type)}
+                    </span>
+                    <InfoTip
+                      className="source-badge-tip"
+                      label={`Как обрабатывается источник ${source.name}`}
+                      text={sourceMetaHelp(source)}
+                    />
                   </div>
                 </div>
 
@@ -4088,7 +4093,7 @@ function RoutesPage({
         </div>
 
         {routesData?.routes.length ? (
-          <div className="route-list">
+          <div className="route-list" tabIndex={0} role="region" aria-label="Список маршрутов">
             {routesData.routes.map((route, index) => (
               <div className="route-row" key={`${route}-${routesData.offset + index}`}>
                 <span className="route-row-index">{formatCount(routesData.offset + index + 1)}</span>
@@ -4312,7 +4317,7 @@ function RoutesPage({
             </div>
 
             {diffData?.routes.length ? (
-              <div className="route-list route-diff-list route-diff-modal-list">
+              <div className="route-list route-diff-list route-diff-modal-list" tabIndex={0} role="region" aria-label="Список отличий">
                 {diffData.routes.map((route, index) => (
                   <div className={`route-row diff-${diffSection}`} key={`${diffSection}-${route}-${diffData.offset + index}`}>
                     <span className="route-row-index">{formatCount(diffData.offset + index + 1)}</span>
@@ -4398,9 +4403,9 @@ function DiagnosticsPage({ data, auth }: { data: PortalData; auth: AuthState | n
       <div className="compact-summary-grid">
         <MetricCard
           label="GoBGP"
-          value={bgpLabel(data)}
+          value={bgpView(data).label}
           note="Установленные / включённые BGP-сессии"
-          tone={bgpTone(data)}
+          tone={bgpView(data).healthy ? "ok" : "warn"}
         />
         <MetricCard
           label="Маршрутов в RIB"
@@ -5841,7 +5846,7 @@ function ServicesPage({
           </div>
 
           <div className="service-jobs-list">
-            {taskCenterNotice && latestJobs.length > 0 && (
+            {taskCenterNotice && (
               <div key={taskCenterNotice.pulseKey} className={`service-inline-notice service-task-notice ${taskCenterNotice.tone}`}>
                 <span>{taskCenterNotice.text}</span>
               </div>
@@ -5888,12 +5893,6 @@ function ServicesPage({
               );
             })}
 
-            {!latestJobs.length && (
-              <div className={`route-empty-state service-empty-state service-task-empty ${taskCenterNotice?.tone ?? "ok"}`}>
-                <span className="service-task-state">нет задач</span>
-                <span>{taskCenterNotice?.text ?? "Завершённые обновления Geosite/GeoIP показаны справа в блоке «Обновление данных модулей»."}</span>
-              </div>
-            )}
           </div>
 
           {applyPreview && (
@@ -6060,7 +6059,8 @@ function ServicesPage({
             <input
               value={candidateQuery}
               onChange={(event) => setCandidateQuery(event.target.value)}
-              placeholder="Найти новый сервис, тип или geosite-код"
+              aria-label="Поиск по найденным сервисам, типу или geosite-коду"
+              placeholder="Поиск по найденным"
             />
           </label>
 
@@ -6223,7 +6223,8 @@ function ServicesPage({
             <input
               value={serviceQuery}
               onChange={(event) => setServiceQuery(event.target.value)}
-              placeholder="Найти сервис, тип, домен или провайдер"
+              aria-label="Поиск по сервисам, типу, домену или провайдеру"
+              placeholder="Поиск по каталогу"
             />
           </label>
 
@@ -6316,7 +6317,7 @@ function ServicesPage({
                 <span className="pill tiny">
                   {formatRuUnit(providersToRender.length || countServiceProviders(service), "провайдер", "провайдера", "провайдеров")}
                 </span>
-                <span className="pill tiny service-route-pill">{routeCount === null ? "—" : formatServiceNumber(routeCount)} маршрутов</span>
+                <span className="pill tiny service-route-pill">{routeCountLabel(routeCount)}</span>
                 <span
                   className={`pill tiny quality-profile-pill ${coverage.tone}`}
                   title={`Охват: ${coverage.text}`}
@@ -6675,7 +6676,7 @@ function communityProfileSummary(profile: CommunityProfile, stat?: CommunityProf
   const serviceCount = profile.services.length;
   const routeCount = stat?.unique_before_aggregation ?? 0;
 
-  return `${formatRuUnit(sourceCount, "источник", "источника", "источников")} · ${formatRuUnit(serviceCount, "модуль", "модуля", "модулей")} · ${formatServiceNumber(routeCount)} маршрутов`;
+  return `${formatRuUnit(sourceCount, "источник", "источника", "источников")} · ${formatRuUnit(serviceCount, "модуль", "модуля", "модулей")} · ${routeCountLabel(routeCount)}`;
 }
 
 function CommunitiesPage({ auth, onRefresh }: { auth: AuthState; onRefresh: () => Promise<void> }) {
@@ -6697,14 +6698,19 @@ function CommunitiesPage({ auth, onRefresh }: { auth: AuthState; onRefresh: () =
     ?? profiles.find((profile) => profile.enabled)
     ?? profiles[0]
     ?? makeCommunityDraft(data?.default_community, 0);
-  const safeMikroTikConnectionName = isRouterOsObjectName(mikrotikConnectionName)
-    ? mikrotikConnectionName
-    : "the333-bgp";
-  const communityMikroTikCommands = buildMikroTikCommunityFilterCommands({
-    community: communityExample.community,
-    connectionName: safeMikroTikConnectionName,
+  const validConnection = isRouterOsObjectName(mikrotikConnectionName);
+  const commandIssue = !profiles.length ? "Сначала добавьте профиль."
+    : !communityExample.enabled ? "Выберите включённый профиль."
+    : typeof communityExample.community !== "string" || !isLargeCommunity(communityExample.community)
+      ? "Исправьте Large Community в профиле. Нужны три числа через двоеточие."
+    : !validConnection ? "Укажите точное имя подключения: от 1 до 64 латинских букв, цифр или знаков . _ -."
+    : null;
+  const communityMikroTikCommands = commandIssue ? null : buildMikroTikCommunityFilterCommands({
+    community: communityExample.community.trim(),
+    connectionName: mikrotikConnectionName,
     profileId: communityExample.id,
   });
+  useEffect(() => setCommunityCopyStatus(null), [communityMikroTikCommands]);
 
   const profileStatById = useMemo(() => {
     const result = new Map<string, CommunityProfileStat>();
@@ -6847,6 +6853,7 @@ function CommunitiesPage({ auth, onRefresh }: { auth: AuthState; onRefresh: () =
   };
 
   const copyCommunityMikroTikCommands = async () => {
+    if (!communityMikroTikCommands) return;
     try {
       await navigator.clipboard.writeText(communityMikroTikCommands);
       setCommunityCopyStatus("Команды скопированы.");
@@ -6988,7 +6995,7 @@ function CommunitiesPage({ auth, onRefresh }: { auth: AuthState; onRefresh: () =
               <div className="service-meta-row community-meta-row">
                 <span className="pill tiny">{formatRuUnit(profile.sources.length, "источник", "источника", "источников")}</span>
                 <span className="pill tiny">{formatRuUnit(profile.services.length, "модуль", "модуля", "модулей")}</span>
-                <span className="pill tiny">{formatServiceNumber(stat?.unique_before_aggregation ?? 0)} маршрутов</span>
+                <span className="pill tiny">{routeCountLabel(stat?.unique_before_aggregation ?? null)}</span>
                 {errors.length > 0 && (
                   <IssueBadge tone="bad" count={errors.length} label="Ошибки профиля" text={errors.join("\n")} />
                 )}
@@ -7039,12 +7046,12 @@ function CommunitiesPage({ auth, onRefresh }: { auth: AuthState; onRefresh: () =
           </div>
           <div>
             <span>Large Community</span>
-            <strong>{communityExample.community}</strong>
+            <strong>{profiles.length ? communityExample.community : "—"}</strong>
             <small>формат: ASN/namespace : номер профиля : метка. Последний «:1» — часть Large Community, не порт.</small>
           </div>
           <div>
             <span>Что менять на MikroTik</span>
-            <strong>Routing → BGP → Connections → {safeMikroTikConnectionName}</strong>
+            <strong>Routing → BGP → Connections → {validConnection ? mikrotikConnectionName : "…"}</strong>
             <small>поле Input Filter (`input.filter`) переключается на отдельную цепочку выбранного профиля.</small>
           </div>
         </div>
@@ -7058,7 +7065,7 @@ function CommunitiesPage({ auth, onRefresh }: { auth: AuthState; onRefresh: () =
                 <div>
                   <strong>{profile.title}</strong>
                   <small>
-                    {profile.enabled ? "включён" : "выключен"} · {formatServiceNumber(stat?.unique_before_aggregation ?? 0)} маршрутов · {profile.id}
+                    {profile.enabled ? "включён" : "выключен"} · {routeCountLabel(stat?.unique_before_aggregation ?? null)} · {profile.id}
                   </small>
                 </div>
                 <code>{profile.community}</code>
@@ -7086,24 +7093,26 @@ function CommunitiesPage({ auth, onRefresh }: { auth: AuthState; onRefresh: () =
             <span>Имя BGP connection</span>
             <input
               value={mikrotikConnectionName}
+              aria-invalid={!validConnection}
               onChange={(event) => setMikrotikConnectionName(event.target.value)}
               placeholder="the333-bgp"
             />
             <small>Точное значение поля `name` из `/routing/bgp/connection/print`.</small>
           </label>
-          <button className="small-action-button" type="button" onClick={copyCommunityMikroTikCommands}>
+          <button className="small-action-button" type="button" disabled={!communityMikroTikCommands} onClick={copyCommunityMikroTikCommands}>
             <IconCopy size={15} stroke={2.2} />
             Скопировать команды
           </button>
         </div>
-        {communityCopyStatus && <div className="route-copy-status">{communityCopyStatus}</div>}
+        {commandIssue && <div className="warn" role="status">{commandIssue}</div>}
+        {communityMikroTikCommands && communityCopyStatus && <div className="route-copy-status">{communityCopyStatus}</div>}
 
         <div className="mikrotik-risk-warning">
           <strong>Перед применением</strong>
-          <span>Создай backup RouterOS и включи Safe Mode. Команда сначала проверит точное имя BGP connection и остановится без изменений при ошибке. Длинный блок содержит 14 защитных reject-правил для private/reserved CIDR, затем принимает только выбранный Large Community и отклоняет остальные маршруты. `session reset` кратковременно перезапустит BGP-сессию; маршруты появятся снова после установления соединения.</span>
+          <span>Сохраните резервную копию RouterOS и включите Safe Mode. Сверьте имя подключения и базовую цепочку <code>the333-bgp-in</code>: в ней остаются правила защиты и шлюз. Фильтр пропустит в эту цепочку только IPv4-маршруты выбранного Large Community, остальные отклонит. Команда <code>session reset</code> перезапустит BGP-сессию. После подключения проверьте число принятых маршрутов.</span>
         </div>
 
-        <pre className="code-box community-mikrotik-code"><code>{communityMikroTikCommands}</code></pre>
+        {communityMikroTikCommands && <pre className="code-box community-mikrotik-code"><code>{communityMikroTikCommands}</code></pre>}
       </section>
 
       {editorOpen && draft && (
@@ -7295,14 +7304,12 @@ function UpdatesPage({ updates, checking, error, onRefresh, onStart }: {
     <motion.div className="dashboard updates-page" initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }}>
       <section className="panel-card compact-panel updates-hero">
         <div>
-          <div className="hero-kicker">Системные обновления</div>
-          <h2>Версии портала</h2>
+          <h2>Версия портала</h2>
           <p>
             Перед обновлением портал делает резервную копию, подготавливает контейнеры новой версии и проверяет готовность сервиса.
           </p>
         </div>
         <div className="updates-current-card">
-          <span>Текущая версия</span>
           <strong>{formatProductVersion(currentVersion, currentChannel)}</strong>
           <small>
             {!updateStateKnown
@@ -7314,7 +7321,7 @@ function UpdatesPage({ updates, checking, error, onRefresh, onStart }: {
         </div>
       </section>
 
-      {updateMessage && <div className="action-status-box">{busy || checking ? "⏳ " : "ℹ️ "}{updateMessage}</div>}
+      {updateMessage && <div role="status" className="action-status-box">{updateMessage}</div>}
 
       <div className="updates-grid">
         <section className="panel-card compact-panel">
@@ -7341,7 +7348,7 @@ function UpdatesPage({ updates, checking, error, onRefresh, onStart }: {
                 />
                 <span>
                   <strong>{version.title ?? formatProductVersion(version.version, version.channel)}</strong>
-                  <small>{version.date} · {version.status}</small>
+                  <small>{[version.date, version.status].filter(Boolean).join(" · ")}</small>
                 </span>
                 <em className={`pill tiny ${version.channel === "beta" ? "warn" : "ok"}`}>
                   {version.channel}
@@ -7373,7 +7380,7 @@ function UpdatesPage({ updates, checking, error, onRefresh, onStart }: {
         <section className="panel-card compact-panel">
           <div className="panel-title">
             <div>
-              <h2>Changelog</h2>
+              <h2>Что изменилось</h2>
               <div className="panel-subtitle">{selectedVersion?.title ?? "Версия не выбрана"}</div>
             </div>
             <span className={`pill ${selectedVersion?.channel === "beta" ? "warn" : "ok"}`}>
@@ -7559,230 +7566,96 @@ function AppShell({
       : "проверка недоступна";
   const routeAutoUpdate = data.runtimeSettings?.route_auto_update;
   const runtimeContainers = data.serverResources?.runtime?.containers ?? [];
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activePage]);
 
+  const resources = data.serverResources;
+  const stats = [
+    { label: "CPU", value: resources?.cpu.used_percent },
+    { label: "RAM", value: resources?.ram.used_percent },
+    { label: "Диск", value: resources?.disk.used_percent },
+  ];
+  const state = serviceState(data);
   return (
-    <div className="app shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-title">
-            <IconSatellite className="brand-satellite" size={28} stroke={1.75} />
-            <span>The333</span><span className="brand-subtitle">· BGP</span>
-          </div>
-        </div>
-
-        <div className="nav-group-title">Управление сервисом</div>
-        {navItems.map((item) => (
-          <button
-            className={`nav-item ${activePage === item.id ? "active" : ""}`}
-            key={item.id}
-            onClick={() => setActivePage(item.id)}
-          >
-            <span className="nav-icon">{item.icon}</span>
-            <span>{item.title}</span>
-          </button>
-        ))}
-
-        <div className="sidebar-runtime-card">
-          <button
-            className="sidebar-time-card"
-            title="Настроить отображение времени"
-            onClick={onOpenTimeSettings}
-          >
-            <span>Время портала</span>
-            <strong>{portalTimeLabel}</strong>
-            <small>{timeZone}</small>
-          </button>
-
-          <div className="sidebar-runtime-grid">
-            <div>
-              <span>Сервис</span>
-              <strong className={serviceState(data).tone}>
-                {serviceState(data).label}
-              </strong>
-            </div>
-            <div>
-              <span>BGP</span>
-              <strong className={bgpTone(data)}>
-                {bgpLabel(data)}
-              </strong>
-            </div>
-            <div>
-              <span>Маршрутов</span>
-              <strong>{data.ready?.publication?.mode === "paused" ? "пауза" : data.ready?.advertised_count ?? "—"}</strong>
-            </div>
-            <div>
-              <span>ASN сервиса</span>
-              <strong>{localAs}</strong>
-            </div>
-            <div className="sidebar-resource-card">
-              <span>Ресурсы</span>
-              <div className="sidebar-resource-values">
-                <strong>
-                  CPU {formatPercent(data.serverResources?.cpu.used_percent)} · RAM {formatPercent(data.serverResources?.ram.used_percent)}
-                </strong>
-                <strong title={data.serverResources?.disk ? `${formatBytes(data.serverResources.disk.free_bytes)} свободно` : "Данные о диске недоступны"}>
-                  Disk {formatPercent(data.serverResources?.disk.used_percent)} · {data.serverResources?.disk ? formatBytes(data.serverResources.disk.free_bytes) : "—"}
-                </strong>
-              </div>
-            </div>
-            <div>
-              <span>Портал</span>
-              <strong>{portalEndpoint}</strong>
-            </div>
-            <div>
-              <span>Backend</span>
-              <strong>{backendEndpoint}</strong>
-            </div>
-            <button
-              className="sidebar-runtime-action"
-              type="button"
-              onClick={onOpenRouteAutoUpdate}
-              title="Открыть настройки автообновления маршрутов"
-              aria-label="Открыть настройки автообновления маршрутов"
-            >
-              <span>Автообновление маршрутов</span>
-              <strong className={routeAutoUpdate?.enabled ? "ok" : "warn"}>
-                {routeAutoUpdate
-                  ? routeAutoUpdate.enabled
-                    ? formatDurationSeconds(routeAutoUpdate.interval_seconds)
-                    : "выключено"
-                  : "—"}
-              </strong>
-            </button>
-            <div className="sidebar-uptime-card">
-              <span>Uptime</span>
-              <div className="sidebar-uptime-values">
-                {runtimeContainers.length > 0 ? runtimeContainers.map((container) => (
-                  <strong
-                    key={container.key}
-                    className={container.status === "running" && container.health !== "unhealthy" ? "ok" : "bad"}
-                  >
-                    {container.label}: {formatCompactUptime(container.uptime_seconds)}
-                  </strong>
-                )) : <strong className="warn">данные недоступны</strong>}
-              </div>
-            </div>
-          </div>
-
-          <button
-            className={`sidebar-update-button ${activePage === "updates" ? "active" : ""} ${updateNotice ? "has-update" : ""}`}
-            type="button"
-            onClick={() => setActivePage("updates")}
-            title="Открыть страницу обновлений портала"
-          >
-            <span>
-              <IconRefresh size={16} stroke={2} />
-              Обновления
-            </span>
-            <strong>{currentProductVersion}</strong>
-            <small>{updateNoticeLabel}</small>
-          </button>
-
-          <button
-            className="sidebar-backup-button"
-            type="button"
-            onClick={onOpenBackup}
-            title="Создать бэкап или восстановить состояние data/config"
-          >
-            <span>
-              <IconDownload size={16} stroke={2} />
-              Бэкап
-            </span>
-            <strong>data / config</strong>
-            <small>создать / откатить</small>
-          </button>
-
-          <button
-            className="sidebar-logout-button"
-            type="button"
-            onClick={onLogout}
-            title="Завершить текущую сессию портала"
-          >
-            <span>
-              <IconPower size={16} stroke={2} />
-              Выйти
-            </span>
-            <small>завершить сессию</small>
+    <div className="console" data-page={activePage}>
+      <aside className="rail">
+        <div className="rail-brand">
+          <Brand />
+          <button type="button" className="mobile-update-button" title="Открыть обновления"
+            onClick={() => setActivePage("updates")}>
+            <IconRefresh size={16} />{updateNotice ? updateNoticeLabel : currentProductVersion}
           </button>
         </div>
-      </aside>
-
-      <main className="content">
-        <div className="mobile-project-bar">
-          <IconSatellite className="brand-satellite" size={27} stroke={1.75} />
-          <span>The333</span>
-          <span className="brand-subtitle">· BGP</span>
-        </div>
-
-        <div className="mobile-status-strip">
-          <div>
-            <span>Сервис</span>
-            <strong className={serviceState(data).tone}>{serviceState(data).label}</strong>
-          </div>
-          <div>
-            <span>BGP</span>
-            <strong className={bgpTone(data)}>{bgpLabel(data)}</strong>
-          </div>
-          <div>
-            <span>Маршруты</span>
-            <strong>{data.ready?.publication?.mode === "paused" ? "пауза" : data.ready?.advertised_count ?? "—"}</strong>
-          </div>
-          <div>
-            <span>ASN</span>
-            <strong>{localAs}</strong>
-          </div>
-          <div>
-            <span>CPU/RAM</span>
-            <strong>{formatPercent(data.serverResources?.cpu.used_percent)} / {formatPercent(data.serverResources?.ram.used_percent)}</strong>
-          </div>
-          <div>
-            <span>Disk</span>
-            <strong>{formatPercent(data.serverResources?.disk.used_percent)}</strong>
-          </div>
-          <button className="mobile-backup-button" type="button" onClick={onOpenBackup}>
-            Бэкап
-          </button>
-          <button
-            className={`mobile-update-button ${updateNotice ? "has-update" : ""}`}
-            type="button"
-            onClick={() => setActivePage("updates")}
-            title={updateNotice ? updateNoticeLabel : "Открыть страницу обновлений"}
-            aria-label={updateNotice ? `${updateNoticeLabel}. Открыть обновления` : "Открыть страницу обновлений"}
-          >
-            <IconRefresh size={15} stroke={2} />
-            <span>{updateNotice ? "NEW" : currentProductVersion}</span>
-          </button>
-          <button
-            className="mobile-logout-button"
-            type="button"
-            onClick={onLogout}
-            title="Завершить текущую сессию портала"
-            aria-label="Выйти из портала"
-          >
-            <IconPower size={17} stroke={2} />
-          </button>
-        </div>
-
-        <div className="topbar page-heading-row">
-          <div className="page-title">
-            <h1>{pageTitle}</h1>
-          </div>
-          <PublicationControl auth={auth} locked={publicationLocked} onChanged={onPublicationChanged} />
-        </div>
-
-        <nav className="mobile-nav scroll-drag-x" aria-label="Мобильная навигация">
+        <nav className="rail-nav" aria-label="Разделы портала">
           {navItems.map((item) => (
-            <button
-              className={`mobile-nav-item ${activePage === item.id ? "active" : ""}`}
-              key={item.id}
-              onClick={() => setActivePage(item.id)}
-            >
-              <span>{item.icon}</span>
-              <span>{item.title}</span>
+            <button type="button" key={item.id} className={`nav-item ${activePage === item.id ? "active" : ""}`}
+              aria-current={activePage === item.id ? "page" : undefined} onClick={() => setActivePage(item.id)}>
+              {item.icon}{item.title}
             </button>
           ))}
         </nav>
+        <div className="rail-bottom">
+          <div className="sidebar-runtime-grid">
+            <div className="rail-line"><span>Сервис</span><strong className={state.tone}>{state.label}</strong></div>
+            <div className="rail-line"><span>BGP</span><strong className={bgpView(data).healthy ? "ok" : "warn"}>{bgpView(data).label}</strong></div>
+            <div className="rail-line"><span>Маршруты</span><strong>{publishedTotal(data)}</strong></div>
+            <div className="rail-gauges">
+              {stats.map(({ label, value }) => (
+                <div key={label} title={label === "Диск" && resources?.disk ? `Свободно: ${formatBytes(resources.disk.free_bytes)}` : undefined}>
+                  <span>{label}</span>
+                  <strong>{formatPercent(value)}</strong>
+                  {typeof value === "number" && <meter aria-label={label} value={value} min={0} max={100} />}
+                </div>
+              ))}
+            </div>
+            <details className="rail-runtime">
+              <summary>Система и Uptime <IconChevronDown size={14} /></summary>
+              <dl>
+                <dt>ASN</dt><dd>{localAs}</dd>
+                <dt>Портал</dt><dd>{portalEndpoint}</dd>
+                <dt>Backend</dt><dd>{backendEndpoint}</dd>
+                <dt>Свободно</dt><dd>{resources?.disk ? formatBytes(resources.disk.free_bytes) : "—"}</dd>
+              </dl>
+              {runtimeContainers.length > 0 ? runtimeContainers.map(c =>
+                <div className="rail-line" key={c.key}>{c.label}
+                  <strong className={c.status === "running" && c.health !== "unhealthy" ? "ok" : "bad"}>
+                    {formatCompactUptime(c.uptime_seconds)}
+                  </strong>
+                </div>) : <span>Uptime недоступен</span>}
+            </details>
+          </div>
+          <div className="rail-tools">
+            <button className="rail-action" type="button" onClick={onOpenRouteAutoUpdate}
+              title="Настройки автообновления маршрутов">
+              <IconClock size={17} />
+              <span>Автообновление маршрутов<small>{routeAutoUpdate ? routeAutoUpdate.enabled ? formatDurationSeconds(routeAutoUpdate.interval_seconds) : "выключено" : "нет данных"}</small></span>
+            </button>
+            <button className={`rail-action sidebar-update-button ${updateNotice ? "has-update" : ""}`}
+              type="button" onClick={() => setActivePage("updates")} title="Открыть страницу обновлений портала"
+              aria-current={activePage === "updates" ? "page" : undefined}>
+              <IconRefresh size={17} />
+              <span>Обновления <small>{currentProductVersion} · {updateNoticeLabel}</small></span>
+            </button>
+            <button className="rail-action" type="button" onClick={onOpenBackup} title="Бэкап и восстановление">
+              <IconArchive size={17} />Бэкап
+            </button>
+            <button className="rail-action" type="button" onClick={onLogout} title="Завершить текущую сессию">
+              <IconLogout size={17} />Выйти
+            </button>
+          </div>
+        </div>
+      </aside>
 
+      <main className="workspace">
+        <header className="workspace-head">
+          <h1>{pageTitle}</h1>
+          <button className="zone-clock" type="button" title={`Часовой пояс: ${timeZone}`}
+            aria-label={`Настроить время портала: ${portalTimeLabel}, ${timeZone}`} onClick={onOpenTimeSettings}>
+            <IconClock size={17} />{portalTimeLabel}
+          </button>
+          <PublicationControl auth={auth} locked={publicationLocked} onChanged={onPublicationChanged} />
+        </header>
         {children}
       </main>
     </div>
@@ -8021,7 +7894,7 @@ export default function App() {
   const page = useMemo(() => {
     if (activePage === "dashboard") {
       return (
-        <Dashboard data={data} />
+        <Dashboard data={data} navigate={setActivePage} />
       );
     }
 
