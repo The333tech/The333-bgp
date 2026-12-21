@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { createPortal } from "react-dom";
 import { bgpSessionView } from "./components/bgpStatusLogic";
 import { RouteMap } from "./components/RouteMap";
+import { jobIsActive, useModuleJobs, type JobStartResponse, type JobsResponse, type PortalJob, type PortalJobStatus } from "./components/useModuleJobs";
 import { RouteTrend } from "./components/RouteTrend";
 import { NetworkGlyph } from "./components/NetworkGlyph";
 import {
@@ -361,40 +362,6 @@ type CommunitiesResponse = {
   time?: string;
 };
 
-type PortalJobStatus = "queued" | "running" | "cancel_requested" | "succeeded" | "failed" | "cancelled";
-
-type PortalJob = {
-  id: string;
-  kind?: string;
-  key?: string;
-  title?: string;
-  status?: PortalJobStatus;
-  stage?: string;
-  progress_percent?: number | null;
-  created_at?: string;
-  started_at?: string | null;
-  finished_at?: string | null;
-  duration_seconds?: number | null;
-  payload?: Record<string, unknown>;
-  result_summary?: Record<string, unknown> | null;
-  error?: string | null;
-  cancel_requested?: boolean;
-  cancellable?: boolean;
-};
-
-type JobsResponse = {
-  ok: boolean;
-  jobs: PortalJob[];
-  time?: string;
-};
-
-type JobStartResponse = {
-  ok: boolean;
-  job: PortalJob;
-  deduplicated?: boolean;
-  time?: string;
-};
-
 type RouteExclusionsStatus = {
   ok: boolean;
   active: string[];
@@ -521,6 +488,7 @@ type ServiceResolveResponse = {
 
 type ServiceApplyPreviewResponse = {
   ok: boolean;
+  time?: string;
   service_routes_enabled?: boolean;
   base?: { count?: number };
   services?: {
@@ -528,11 +496,11 @@ type ServiceApplyPreviewResponse = {
     covered_by_base_count?: number;
     not_covered_by_base_count?: number;
   };
-  current_advertised?: { count?: number };
-  final?: { count?: number };
-  diff_vs_current_advertised?: {
-    add_count?: number;
-    delete_count?: number;
+  current_advertised: { count: number };
+  final: { count: number };
+  diff_vs_current_advertised: {
+    add_count: number;
+    delete_count: number;
     add_first_50?: string[];
     delete_first_50?: string[];
   };
@@ -1003,21 +971,8 @@ const MANUAL_UPDATE_HELP = `Ручное обновление:
 4. Добавляет/удаляет маршруты в GoBGP;
 5. Обновляет последний удачный набор и историю обновлений.`;
 
-const SERVICE_PREVIEW_HELP = `Предпросмотр маршрутов модулей сервисов:
-1. Перечитывает включённые модули сервисов;
-2. Считает итоговый набор маршрутов модулей сервисов;
-3. Сравнивает его с текущими опубликованными маршрутами;
-4. Показывает добавление, удаление и итоговое количество маршрутов;
-5. НЕ меняет GoBGP RIB;
-6. НЕ меняет маршруты на MikroTik.`;
-
-const SERVICE_APPLY_HELP = `Применение маршрутов модулей сервисов:
-1. Запускает backend /update;
-2. Собирает базовые маршруты и включённые маршруты модулей сервисов;
-3. Выполняет safety-check;
-4. Добавляет/удаляет маршруты в GoBGP;
-5. После BGP MikroTik получает изменения автоматически.
-Важно: перед нажатием желательно сделать «Предпросмотр применения».`;
+const SERVICE_PREVIEW_HELP = "Сравнение опубликованных маршрутов с расчётом по базе и включённым модулям. Публикация не меняется.";
+const SERVICE_APPLY_HELP = "Повторный сбор базы и включённых модулей с проверками перед публикацией в GoBGP. Итог может отличаться от предпросмотра.";
 
 const SERVICE_TOGGLE_HELP = `Включить/выключить модуль сервиса:
 1. Меняет только service_state.json;
@@ -1031,24 +986,7 @@ const SERVICE_RESOLVE_HELP = `Предпросмотр одного модуля
 3. НЕ включает модуль;
 4. НЕ применяет маршруты.`;
 
-const SERVICE_SOURCE_AUTO_HELP = `Автообновление данных модулей:
-1. Включает или выключает автоматическую проверку выбранного типа данных;
-2. Используется backend-циклом автообновления;
-3. Маршруты применяются только через общий процесс обновления;
-4. GoBGP RIB не меняется от самого переключателя.`;
-
-const SERVICE_SOURCE_REFRESH_HELP = `Обновить данные вручную:
-1. Прямо сейчас проверяет включённые модули сервисов;
-2. Перечитывает провайдеры выбранного типа;
-3. Показывает количество проверенных сервисов, маршрутов, ошибок и предупреждений;
-4. НЕ применяет маршруты в GoBGP.`;
-
-const SERVICE_CANDIDATE_REFRESH_HELP = `Обновить каталог найденных сервисов:
-1. Сканирует V2Fly Geosite;
-2. Находит сервисы, которых ещё нет в каталоге;
-3. Определяет тип и риск кандидата;
-4. НЕ включает новые модули автоматически;
-5. НЕ меняет GoBGP RIB.`;
+const SERVICE_SOURCE_AUTO_HELP = "Автообновление проверяет выбранный источник по расписанию. Ручное обновление запрашивает его сейчас. Публикация маршрутов выполняется отдельно.";
 
 const SERVICE_CANDIDATE_IMPORT_HELP = `Добавить найденный сервис:
 1. Создаёт или восстанавливает модуль в пользовательском каталоге;
@@ -1247,6 +1185,7 @@ function InfoTip({
 
 function HelpButton({
   className,
+  label,
   disabled,
   onClick,
   children,
@@ -1255,6 +1194,7 @@ function HelpButton({
   type = "button"
 }: {
   className: string;
+  label?: string;
   disabled?: boolean;
   onClick?: () => void;
   children: React.ReactNode;
@@ -1266,6 +1206,7 @@ function HelpButton({
     <span className="help-control">
       <button
         className={`${className} help-button`}
+        aria-label={label}
         disabled={disabled}
         onClick={onClick}
         type={type}
@@ -4641,10 +4582,6 @@ function HistoryPage({ data }: { data: PortalData }) {
                   <span>{event.subtitle}</span>
                 </div>
 
-                <div className="service-job-progress" aria-hidden="true">
-                  <span style={{ width: event.tone === "warn" ? "64%" : "100%" }} />
-                </div>
-
                 <div className="service-job-meta">
                   <span className={`pill tiny ${event.tone}`}>{event.statusLabel}</span>
                   <span>{event.summary}</span>
@@ -4686,18 +4623,6 @@ function formatServiceNumber(value: number | null | undefined): string | number 
   return typeof value === "number" ? value : "—";
 }
 
-function jobIsActive(job?: PortalJob): boolean {
-  return ["queued", "running", "cancel_requested"].includes(job?.status ?? "");
-}
-
-function jobIsRefresh(job?: PortalJob): boolean {
-  return ["service_source_refresh", "service_candidates_refresh"].includes(job?.kind ?? "");
-}
-
-function jobBelongsToTaskCenter(job: PortalJob): boolean {
-  return ["route_update", "service_apply_preview", "service_source_refresh", "service_candidates_refresh"].includes(job.kind ?? "");
-}
-
 function jobStatusLabel(status?: PortalJobStatus): string {
   if (status === "queued") return "в очереди";
   if (status === "running") return "выполняется";
@@ -4708,10 +4633,16 @@ function jobStatusLabel(status?: PortalJobStatus): string {
   return "неизвестно";
 }
 
-function jobTone(status?: PortalJobStatus): "ok" | "warn" | "bad" {
-  if (status === "failed") return "bad";
-  if (status === "queued" || status === "running" || status === "cancel_requested") return "warn";
-  return "ok";
+function jobOutcome(job: PortalJob): { label: string; tone: "ok" | "warn" | "bad" } {
+  // The worker can finish normally while a provider reports a failed refresh.
+  const result = job.result_summary;
+  if (job.status === "failed" || (job.status === "succeeded" && (result?.ok === false || Number(result?.errors_count) > 0))) {
+    return { label: "ошибка", tone: "bad" };
+  }
+  if (job.status === "succeeded" && Number(result?.warnings_count) > 0) {
+    return { label: "с предупреждениями", tone: "warn" };
+  }
+  return { label: jobStatusLabel(job.status), tone: job.status === "succeeded" ? "ok" : "warn" };
 }
 
 function RouteTaskProgress({ job, pollingFailed }: { job: PortalJob; pollingFailed: boolean }) {
@@ -4725,9 +4656,9 @@ function RouteTaskProgress({ job, pollingFailed }: { job: PortalJob; pollingFail
   const preview = job.kind === "service_apply_preview";
   return (
     <div className="route-task-progress">
-      <div className="service-job-progress is-indeterminate" role="progressbar" aria-label={job.title ?? "Обработка маршрутов"}>
+      {!pollingFailed && <div className="service-job-progress is-indeterminate" role="progressbar" aria-label={job.title ?? "Обработка маршрутов"}>
         <span />
-      </div>
+      </div>}
       <div className="route-task-progress-note" role="status">
         {!preview && pollingFailed
           ? "Нет связи с сервером. Статус уточняется, повторно запускать задачу не нужно."
@@ -4793,14 +4724,15 @@ function portalEventTimestamp(event: PortalEvent): number {
 
 function jobToPortalEvent(job: PortalJob): PortalEvent {
   const time = jobEventTime(job);
-  const tone = jobTone(job.status);
+  const { label, tone } = jobOutcome(job);
+  const stage = jobIsActive(job) && job.stage ? job.stage : label;
 
   return {
     id: `job:${job.id}`,
     title: job.title ?? job.kind ?? job.id,
-    subtitle: `${job.stage ?? jobStatusLabel(job.status)} · ${formatDate(time ?? undefined)}`,
-    summary: jobSummaryText(job),
-    statusLabel: jobStatusLabel(job.status),
+    subtitle: `${stage} · ${formatDate(time ?? undefined)}`,
+    summary: job.error || (job.result_summary ? jobSummaryText(job) : ""),
+    statusLabel: label,
     tone,
     time
   };
@@ -4846,6 +4778,7 @@ const SERVICE_CATEGORY_LABELS: Record<string, string> = {
   gaming: "Игры",
   media: "Медиа",
   messenger: "Мессенджеры",
+  other: "Другие",
   platform: "Платформы",
   productivity: "Работа",
   service: "Сервисы",
@@ -5168,11 +5101,122 @@ function bgpStateHelp(row: GobgpNeighborRow): string {
 4. Подробный raw output смотри ниже в блоке GoBGP.`;
 }
 
-function ServicesPage({
-  auth,
-  onRefresh
-}: {
+function ModuleJobResult({ job }: { job: PortalJob }) {
+  const time = jobEventTime(job);
+  const { tone, label } = jobOutcome(job);
+  const summary = job.result_summary;
+  const stats = summary ? [
+    ["final_count", "Всего маршрутов"], ["added", "Добавлено"], ["deleted", "Удалено"],
+    ["providers_checked", "Провайдеров"], ["accepted", "Маршрутов"], ["total_count", "Найдено"],
+    ["importable_count", "Доступно"], ["existing_count", "В каталоге"],
+    ["errors_count", "Ошибок"], ["warnings_count", "Предупреждений"]
+  ].flatMap(([key, name]) => typeof summary[key] === "number" ? [`${name}: ${formatCount(summary[key])}`] : []) : [];
+
+  return (
+    <div className={`service-job-row task-result ${tone}`}>
+      <div className="task-line">
+        <strong>{job.title || "Операция модулей"}</strong>
+        <span className="task-state">
+          {tone === "ok" ? <IconCheck size={16}/> : job.status === "cancelled" ? <IconX size={16}/> : <IconAlertTriangle size={16}/>}
+          {label[0].toUpperCase() + label.slice(1)}
+        </span>
+      </div>
+      <span>{[time && formatDate(time), job.duration_seconds != null && formatHistoryDuration(job.duration_seconds)].filter(Boolean).join(" · ")}</span>
+      {stats.length > 0 && <span>{stats.join(" · ")}</span>}
+      {tone === "bad" && <div className="task-error">{job.error || (job.kind === "service_source_refresh"
+        ? "Не все источники обновились. Подробности в разделе «Данные модулей»."
+        : "Сервер не сообщил причину ошибки.")}</div>}
+    </div>
+  );
+}
+
+function ModulePreview({ preview }: { preview: ServiceApplyPreviewResponse }) {
+  const diff = preview.diff_vs_current_advertised;
+  const added = diff.add_count;
+  const removed = diff.delete_count;
+  const large = added > 50 || removed > 20;
+  const changes = [
+    { title: "Добавятся", count: added, items: diff.add_first_50 },
+    { title: "Уйдут", count: removed, items: diff.delete_first_50 }
+  ];
+  return (
+    <div className="task-preview">
+      <div className="task-line" role="status">
+        <strong>Предпросмотр · не применено</strong>
+        {preview.time && <span>{formatDate(preview.time)}</span>}
+      </div>
+      <div className="task-compare">
+        <div><span>Сейчас</span><strong>{formatCount(preview.current_advertised?.count)}</strong></div>
+        <IconChevronRight size={20} aria-hidden="true" />
+        <div><span>По расчёту</span><strong>{formatCount(preview.final.count)}</strong></div>
+        <div className="task-delta">
+          {added === 0 && removed === 0 ? <span>Без изменений</span> : <>
+            <span>Добавится <b>+{formatCount(added)}</b></span>
+            <span>Уйдёт <b>−{formatCount(removed)}</b></span>
+          </>}
+        </div>
+      </div>
+      {preview.service_routes_enabled === false && <span className="task-warning">Расчёт включает модули, но их публикация отключена на сервере.</span>}
+      {large && <span className="task-warning">Много изменений. Проверьте выбранные модули и префиксы перед применением.</span>}
+      <details className="task-disclosure">
+        <summary><IconChevronRight size={15}/>Состав расчёта{added + removed > 0 ? " и изменения маршрутов" : ""}</summary>
+        <div className="task-figures">
+          <span>База: {formatCount(preview.base?.count)}</span><span>Модули: {formatCount(preview.services?.route_count)}</span>
+          <span>Уже в базе: {formatCount(preview.services?.covered_by_base_count)}</span><span>Вне базы: {formatCount(preview.services?.not_covered_by_base_count)}</span>
+          {changes.filter(change => change.count > 0).map(({ title, count, items }) => (
+            <div className="task-prefixes" key={title}>
+              <strong>{title}: {formatCount(count)}{items?.length && items.length < count ? ` · показано ${items.length}` : ""}</strong>
+              {items?.length ? items.map(prefix => <code key={prefix}>{prefix}</code>) : "Список не передан"}
+            </div>
+          ))}
+        </div>
+      </details>
+    </div>
+  );
+}
+
+function ModuleDataRow({ label, auto, updated, failed, warning, active, disabled, toggle, refresh, children }: {
+  label: string;
+  auto?: boolean;
+  updated?: string | null;
+  failed?: boolean;
+  warning?: boolean;
+  active: boolean;
+  disabled: boolean;
+  toggle: () => void;
+  refresh: () => void;
+  children: React.ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const id = useId();
+  return (
+    <div className="module-feed">
+      <button type="button" className="module-feed-name" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>
+        <IconChevronRight size={16} aria-hidden="true" />
+        <span>
+          <strong>{label}</strong>
+          <span className={active || warning ? "task-warning" : failed ? "task-error" : ""}>
+            {active ? "Обновление в работе" : failed ? "Ошибка обновления" : warning ? "Есть предупреждения" : updated ? formatDate(updated) : "Нет даты обновления"}
+          </span>
+        </span>
+      </button>
+      <button type="button" role="switch" aria-checked={auto === true} className="module-auto" disabled={disabled || auto == null}
+        aria-label={`Автообновление: ${label}`} title={`Автообновление: ${label}`} onClick={toggle}>
+        <span aria-hidden="true"/>Авто
+      </button>
+      <button type="button" className="task-refresh" disabled={disabled} onClick={refresh}
+        aria-label={`Обновить вручную: ${label}`} title={`Обновить вручную: ${label}`}>
+        <IconRefresh size={17} aria-hidden="true"/>
+      </button>
+      <div id={id} className="task-figures" hidden={!expanded}>{children}</div>
+    </div>
+  );
+}
+
+function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
   auth: AuthState;
+  data: PortalData;
+  onOpenAutoUpdate: () => void;
   onRefresh: () => Promise<void>;
 }) {
   const [services, setServices] = useState<ServicesResponse | null>(null);
@@ -5189,14 +5233,12 @@ function ServicesPage({
   const [candidateCategory, setCandidateCategory] = useState("all");
   const [candidateSort, setCandidateSort] = useState<CandidateSortMode>("new");
   const [candidatePage, setCandidatePage] = useState(1);
+  const [discovery, setDiscovery] = useState(false);
   const [candidateDetailsId, setCandidateDetailsId] = useState<string | null>(null);
   const [serviceDetailsId, setServiceDetailsId] = useState<string | null>(null);
-  const [jobs, setJobs] = useState<PortalJob[]>([]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [previewStartedAt, setPreviewStartedAt] = useState<string | null>(null);
   const [applyPreviewError, setApplyPreviewError] = useState<string | null>(null);
-  const [jobPollingFailed, setJobPollingFailed] = useState(false);
-  const [actionStatus, setActionStatus] = useState<string | null>(null);
   const [candidateNotice, setCandidateNotice] = useState<ServiceNotice | null>(null);
   const [catalogNotice, setCatalogNotice] = useState<ServiceNotice | null>(null);
   const [taskCenterNotice, setTaskCenterNotice] = useState<ServiceNotice | null>(null);
@@ -5209,7 +5251,8 @@ function ServicesPage({
 
   const loadServices = useCallback(async () => {
     try {
-      const payload = await apiFetch<ServicesResponse>("/api/services", auth);
+      const payload = await apiFetch<ServicesResponse>("/api/services", auth, { signal: AbortSignal.timeout(15_000) });
+      if (!payload.ok) throw new Error("Сервер не подтвердил данные модулей");
       setServices(payload);
       setServiceLoadError(null);
     } catch (error) {
@@ -5218,43 +5261,67 @@ function ServicesPage({
     }
   }, [auth]);
 
-  const loadJobs = useCallback(async () => {
+  const [candidateLoadFailed, setCandidateLoadFailed] = useState(false);
+  const loadCandidates = useCallback(async () => {
     try {
-      const payload = await apiFetch<JobsResponse>("/api/jobs?limit=8", auth, { signal: AbortSignal.timeout(8_000) });
-      if (!payload.ok) throw new Error("Не удалось получить состояние задач.");
-      setJobs(payload.jobs ?? []);
-      setJobPollingFailed(false);
+      const payload = await apiFetch<ServiceCandidatesResponse>("/api/services/candidates", auth, { signal: AbortSignal.timeout(15_000) });
+      setCandidates(payload);
+      setCandidateLoadFailed(false);
     } catch (error) {
-      setJobPollingFailed(true);
+      setCandidateLoadFailed(true);
       throw error;
     }
   }, [auth]);
 
-  const loadCandidates = useCallback(async () => {
-    const payload = await apiFetch<ServiceCandidatesResponse>("/api/services/candidates", auth);
-    setCandidates(payload);
-  }, [auth]);
-
   useEffect(() => {
-    void Promise.allSettled([loadServices(), loadJobs(), loadCandidates()]);
-  }, [loadCandidates, loadJobs, loadServices]);
+    void Promise.allSettled([loadServices(), loadCandidates()]);
+  }, [loadCandidates, loadServices]);
 
-  const moduleJobs = jobs.filter(jobBelongsToTaskCenter);
-  const activeModuleJobCount = moduleJobs.filter(jobIsActive).length;
-
+  const previewGeneration = useRef(0);
+  const invalidatePreview = useCallback(() => {
+    previewGeneration.current++;
+    setApplyPreview(null);
+    setApplyPreviewError(null);
+    setTaskCenterNotice(null);
+  }, []);
+  const refreshData = useCallback(() => {
+    void Promise.allSettled([loadServices(), loadCandidates(), onRefresh()]);
+  }, [loadCandidates, loadServices, onRefresh]);
+  const { jobs, issue, checking, checkedAt, check, accept } = useModuleJobs(auth, invalidatePreview, refreshData);
+  const offline = issue !== null;
+  const activeJobs = jobs?.filter(jobIsActive) ?? [];
+  const completed = (jobs?.filter(job => !jobIsActive(job)) ?? [])
+    .sort((a, b) => (Date.parse(jobEventTime(b) ?? "") || 0) - (Date.parse(jobEventTime(a) ?? "") || 0));
+  const schedule = data.runtimeSettings?.route_auto_update;
+  const publication = data.ready || data.diagnostics ? publicationState(data) : "unknown";
+  const scheduledRun = schedule?.schedule_state === "running";
+  const lastChange = data.history?.history.at(-1);
+  const revision = lastChange?.operation_id || lastChange?.time;
+  const seenRevision = useRef(revision);
   useEffect(() => {
-    if (activeModuleJobCount <= 0) return;
+    // Scheduled collections take the route lock but do not appear in /api/jobs.
+    const changed = revision && seenRevision.current && revision !== seenRevision.current;
+    if (revision) seenRevision.current = revision;
+    if (scheduledRun || changed) invalidatePreview();
+    if (changed && lastChange?.trigger === "auto") {
+      void Promise.allSettled([loadServices(), loadCandidates()]);
+    }
+  }, [scheduledRun, revision, lastChange?.trigger, invalidatePreview, loadServices, loadCandidates]);
+  const awaitingJobs = jobs === null || offline;
+  const updating = Boolean(busyAction) || activeJobs.length > 0 || scheduledRun;
+  const blocked = updating || awaitingJobs || !services?.ok || Boolean(serviceLoadError);
+  const catalogRef = useRef<HTMLDivElement>(null);
+  const tasksRef = useRef<HTMLElement>(null);
 
-    let pending = false;
-    const timer = window.setInterval(() => {
-      if (pending) return;
-      pending = true;
-      void loadJobs().catch(() => {}).finally(() => { pending = false; });
-      void Promise.allSettled([loadServices(), loadCandidates(), onRefresh()]);
-    }, 2200);
-
-    return () => window.clearInterval(timer);
-  }, [activeModuleJobCount, loadCandidates, loadJobs, loadServices, onRefresh]);
+  function showCatalog(sort: ServiceSortMode) {
+    setDiscovery(false);
+    setServiceCategory("all");
+    setServiceQuery("");
+    setServicePage(1);
+    setServiceSort(sort);
+    catalogRef.current?.focus({ preventScroll: true });
+    catalogRef.current?.scrollIntoView({ block: "start" });
+  }
 
   const catalog = services?.catalog ?? [];
   const enabledCount = catalog.filter((service) => serviceEnabled(services, service.id)).length;
@@ -5265,8 +5332,6 @@ function ServicesPage({
   const sourceRefreshSources = useMemo(() => {
     return Object.values(services?.source_refresh?.sources ?? {}).sort((a, b) => a.label.localeCompare(b.label, "ru"));
   }, [services]);
-  const taskCenterJobs = moduleJobs;
-  const getActiveJobByKey = useCallback((key: string) => jobs.find((job) => job.key === key && jobIsActive(job)), [jobs]);
   const normalizedServiceQuery = serviceQuery.trim().toLowerCase();
   const serviceCategories = useMemo(() => {
     return [...new Set(catalog.map((service) => service.category ?? "service"))]
@@ -5369,7 +5434,6 @@ function ServicesPage({
       setPreviewError(null);
       if (resolveResult?.id !== serviceId) setResolveResult(null);
       setBusyAction(`preview:${serviceId}`);
-      setActionStatus(`Предпросмотр модуля ${serviceId}...`);
       setCatalogNotice(makeNotice("warn", `Считаю предпросмотр модуля ${serviceId}. Результат появится в открытом окне параметров.`));
 
       const payload = await apiFetch<ServiceResolveResponse>(
@@ -5380,9 +5444,6 @@ function ServicesPage({
 
       setResolveResult(payload);
       const status = serviceDataStatus(previewRuntime(payload));
-      setActionStatus(
-        `Предпросмотр готов: ${payload.final_count ?? "—"} маршрутов, модуль ${payload.enabled ? "включён" : "выключен"}.`
-      );
       setCatalogNotice(
         makeNotice(
           status.tone === "neutral" ? "warn" : status.tone,
@@ -5391,7 +5452,6 @@ function ServicesPage({
       );
     } catch (error) {
       setPreviewError({ id: serviceId, message: error instanceof Error ? error.message : String(error) });
-      setActionStatus(error instanceof Error ? error.message : String(error));
       setCatalogNotice(makeNotice("bad", error instanceof Error ? error.message : String(error)));
     } finally {
       setBusyAction(null);
@@ -5402,14 +5462,12 @@ function ServicesPage({
     const verb = enabled ? "включить" : "выключить";
 
     if (!confirm(`${verb[0].toUpperCase()}${verb.slice(1)} модуль "${serviceId}"? Маршруты НЕ будут применены автоматически.`)) {
-      setActionStatus("Действие отменено.");
       setCatalogNotice(makeNotice("info", "Действие отменено."));
       return;
     }
 
     try {
       setBusyAction(`toggle:${serviceId}`);
-      setActionStatus(`${enabled ? "Включаю" : "Выключаю"} модуль ${serviceId}...`);
       setCatalogNotice(makeNotice("warn", `${enabled ? "Включаю" : "Выключаю"} модуль ${serviceId}...`));
 
       await apiFetch<Record<string, unknown>>("/api/services/set-enabled", auth, {
@@ -5417,18 +5475,15 @@ function ServicesPage({
         body: JSON.stringify({ id: serviceId, enabled })
       });
 
+      invalidatePreview();
       await loadServices();
-      setActionStatus(
-        `Модуль ${serviceId} сохранён как ${enabled ? "включён" : "выключен"}. Дальше в блоке «Центр задач» нажми «Предпросмотр маршрутов модулей», затем «Применить маршруты модулей».`
-      );
       setCatalogNotice(
         makeNotice(
           "warn",
-          `Модуль ${serviceId} сохранён как ${enabled ? "включён" : "выключен"}. Дальше в блоке «Центр задач» нажми «Предпросмотр маршрутов модулей», затем «Применить маршруты модулей».`
+          `${catalog.find(item => item.id === serviceId)?.title || serviceId}: модуль ${enabled ? "включён" : "выключен"}. Сохранение не запускает публикацию.`
         )
       );
     } catch (error) {
-      setActionStatus(error instanceof Error ? error.message : String(error));
       setCatalogNotice(makeNotice("bad", error instanceof Error ? error.message : String(error)));
     } finally {
       setBusyAction(null);
@@ -5438,7 +5493,6 @@ function ServicesPage({
   const setSourceRefreshAuto = async (kind: string, enabled: boolean) => {
     try {
       setBusyAction(`source-auto:${kind}`);
-      setActionStatus(`${enabled ? "Включаю" : "Выключаю"} автообновление ${kind}...`);
       setTaskCenterNotice(makeNotice("warn", `${enabled ? "Включаю" : "Выключаю"} автообновление ${kind}...`));
 
       await apiFetch<Record<string, unknown>>(`/api/services/source-refresh/${encodeURIComponent(kind)}/auto`, auth, {
@@ -5447,42 +5501,8 @@ function ServicesPage({
       });
 
       await loadServices();
-      setActionStatus(`Автообновление ${kind} ${enabled ? "включено" : "выключено"}.`);
       setTaskCenterNotice(makeNotice("ok", `Автообновление ${kind} ${enabled ? "включено" : "выключено"}.`));
     } catch (error) {
-      setActionStatus(error instanceof Error ? error.message : String(error));
-      setTaskCenterNotice(makeNotice("bad", error instanceof Error ? error.message : String(error)));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const runSourceRefresh = async (kind: string, label: string) => {
-    try {
-      setBusyAction(`source-refresh:${kind}`);
-      setActionStatus(`Ставлю обновление ${label} в очередь задач...`);
-      setTaskCenterNotice(makeNotice("warn", `Ставлю обновление ${label} в очередь задач...`));
-
-      const payload = await apiFetch<JobStartResponse>(`/api/services/source-refresh/${encodeURIComponent(kind)}/job`, auth, {
-        method: "POST"
-      });
-
-      await loadJobs();
-      setActionStatus(
-        payload.deduplicated
-          ? `${label}: такая задача уже выполняется.`
-          : `${label}: задача запущена. Прогресс виден в «Центре задач», итог останется в «Обновление данных модулей».`
-      );
-      setTaskCenterNotice(
-        makeNotice(
-          payload.deduplicated ? "info" : "ok",
-          payload.deduplicated
-            ? `${label}: такая задача уже выполняется.`
-            : `${label}: задача запущена. Прогресс виден в «Центре задач», итог останется в «Обновление данных модулей».`
-        )
-      );
-    } catch (error) {
-      setActionStatus(error instanceof Error ? error.message : String(error));
       setTaskCenterNotice(makeNotice("bad", error instanceof Error ? error.message : String(error)));
     } finally {
       setBusyAction(null);
@@ -5492,7 +5512,6 @@ function ServicesPage({
   const setCandidateAuto = async (enabled: boolean) => {
     try {
       setBusyAction("candidate-auto");
-      setActionStatus(`${enabled ? "Включаю" : "Выключаю"} автообновление каталога найденных сервисов...`);
       setTaskCenterNotice(makeNotice("warn", `${enabled ? "Включаю" : "Выключаю"} автообновление каталога найденных сервисов...`));
 
       await apiFetch<Record<string, unknown>>("/api/services/candidates/auto", auth, {
@@ -5501,42 +5520,8 @@ function ServicesPage({
       });
 
       await loadCandidates();
-      setActionStatus(`Автообновление каталога найденных сервисов ${enabled ? "включено" : "выключено"}.`);
       setTaskCenterNotice(makeNotice("ok", `Автообновление каталога найденных сервисов ${enabled ? "включено" : "выключено"}.`));
     } catch (error) {
-      setActionStatus(error instanceof Error ? error.message : String(error));
-      setTaskCenterNotice(makeNotice("bad", error instanceof Error ? error.message : String(error)));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const refreshCandidateCatalog = async () => {
-    try {
-      setBusyAction("candidate-refresh");
-      setActionStatus("Ставлю обновление каталога найденных сервисов в очередь задач...");
-      setTaskCenterNotice(makeNotice("warn", "Ставлю обновление каталога найденных сервисов в очередь задач..."));
-
-      const payload = await apiFetch<JobStartResponse>("/api/services/candidates/refresh/job", auth, {
-        method: "POST"
-      });
-
-      await loadJobs();
-      setActionStatus(
-        payload.deduplicated
-          ? "Обновление каталога найденных сервисов уже выполняется."
-          : "Обновление каталога найденных сервисов запущено. Прогресс виден в «Центре задач», итог останется в «Обновление данных модулей»."
-      );
-      setTaskCenterNotice(
-        makeNotice(
-          payload.deduplicated ? "info" : "ok",
-          payload.deduplicated
-            ? "Обновление каталога найденных сервисов уже выполняется."
-            : "Обновление каталога найденных сервисов запущено. Прогресс виден в «Центре задач», итог останется в «Обновление данных модулей»."
-        )
-      );
-    } catch (error) {
-      setActionStatus(error instanceof Error ? error.message : String(error));
       setTaskCenterNotice(makeNotice("bad", error instanceof Error ? error.message : String(error)));
     } finally {
       setBusyAction(null);
@@ -5547,14 +5532,12 @@ function ServicesPage({
     const importVerb = candidate.restorable ? "В каталог" : "Добавить";
 
     if (!confirm(`${importVerb} "${candidate.title ?? candidate.id}" в каталог модулей сервисов? Модуль будет добавлен выключенным, маршруты НЕ будут применены автоматически.`)) {
-      setActionStatus("Добавление кандидата отменено.");
       setCandidateNotice(makeNotice("info", "Добавление кандидата отменено."));
       return;
     }
 
     try {
       setBusyAction(`candidate-import:${candidate.id}`);
-      setActionStatus(`${candidate.restorable ? "Возвращаю" : "Добавляю"} ${candidate.title ?? candidate.id} в каталог модулей сервисов...`);
       setCandidateNotice(makeNotice("warn", `${candidate.restorable ? "Возвращаю" : "Добавляю"} ${candidate.title ?? candidate.id} в каталог модулей сервисов...`));
 
       const payload = await apiFetch<ServiceCandidateImportResponse>("/api/services/candidates/import", auth, {
@@ -5562,14 +5545,10 @@ function ServicesPage({
         body: JSON.stringify({ ids: [candidate.id], enabled: false })
       });
 
+      invalidatePreview();
       await Promise.all([loadServices(), loadCandidates()]);
 
       const imported = payload.imported?.[0];
-      setActionStatus(
-        imported
-          ? `${imported.title ?? imported.id} ${candidate.restorable ? "возвращён" : "добавлен"} в каталог выключенным. После включения маршруты публикуются через «Центр задач»: сначала предпросмотр, затем применение.`
-          : `Кандидат не добавлен: ${payload.skipped?.[0]?.reason ?? "неизвестная причина"}.`
-      );
       setCandidateNotice(
         makeNotice(
           imported ? "ok" : "bad",
@@ -5579,7 +5558,6 @@ function ServicesPage({
         )
       );
     } catch (error) {
-      setActionStatus(error instanceof Error ? error.message : String(error));
       setCandidateNotice(makeNotice("bad", error instanceof Error ? error.message : String(error)));
     } finally {
       setBusyAction(null);
@@ -5588,14 +5566,12 @@ function ServicesPage({
 
   const removeServiceFromCatalog = async (service: ServiceCatalogItem) => {
     if (!confirm(`Исключить "${service.title ?? service.id}" из каталога модулей сервисов? Модуль будет перенесён в «Найденные сервисы», GoBGP RIB не изменится до отдельного применения маршрутов.`)) {
-      setActionStatus("Исключение модуля отменено.");
       setCatalogNotice(makeNotice("info", "Исключение модуля отменено."));
       return;
     }
 
     try {
       setBusyAction(`remove:${service.id}`);
-      setActionStatus(`Исключаю ${service.title ?? service.id} из каталога...`);
       setCatalogNotice(makeNotice("warn", `Исключаю ${service.title ?? service.id} из каталога...`));
 
       const payload = await apiFetch<ServiceRemoveResponse>("/api/services/remove", auth, {
@@ -5603,15 +5579,11 @@ function ServicesPage({
         body: JSON.stringify({ ids: [service.id], auto_discovered_only: false })
       });
 
+      invalidatePreview();
       await Promise.all([loadServices(), loadCandidates()]);
       if (serviceDetailsId === service.id) setServiceDetailsId(null);
 
       const removed = payload.removed?.[0];
-      setActionStatus(
-        removed
-          ? `${removed.title ?? removed.id} исключён из каталога. Для удаления его маршрутов из публикации открой «Центр задач»: сначала предпросмотр, затем применение.`
-          : `Модуль не исключён: ${payload.skipped?.[0]?.reason ?? "неизвестная причина"}.`
-      );
       setCatalogNotice(
         makeNotice(
           removed ? "warn" : "bad",
@@ -5621,431 +5593,260 @@ function ServicesPage({
         )
       );
     } catch (error) {
-      setActionStatus(error instanceof Error ? error.message : String(error));
       setCatalogNotice(makeNotice("bad", error instanceof Error ? error.message : String(error)));
     } finally {
       setBusyAction(null);
     }
   };
 
-  const cancelJob = async (jobId: string) => {
+  const submitJob = async (action: string, url: string) => {
+    if (busyAction || awaitingJobs) return;
+    setBusyAction(action);
+    invalidatePreview();
     try {
-      setBusyAction(`job-cancel:${jobId}`);
-      setActionStatus("Отменяю задачу до начала выполнения...");
-      setTaskCenterNotice(makeNotice("warn", "Отменяю задачу до начала выполнения..."));
-
-      await apiFetch<Record<string, unknown>>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, auth, {
-        method: "POST"
-      });
-
-      await loadJobs();
-      setActionStatus("Задача отменена до начала выполнения.");
-      setTaskCenterNotice(makeNotice("ok", "Задача отменена до начала выполнения."));
+      const result = await apiFetch<JobStartResponse>(url, auth, { method: "POST", signal: AbortSignal.timeout(15_000) });
+      accept(result);
     } catch (error) {
-      setActionStatus(error instanceof Error ? error.message : String(error));
-      setTaskCenterNotice(makeNotice("bad", error instanceof Error ? error.message : String(error)));
+      setTaskCenterNotice(makeNotice("bad", error instanceof ApiError
+        ? error.message : "Нет подтверждения от сервера. Проверьте статус задачи перед повторным запуском."));
+      await check();
     } finally {
       setBusyAction(null);
     }
   };
 
   const loadApplyPreview = async () => {
-    setApplyPreview(null);
-    setApplyPreviewError(null);
+    if (blocked) return;
+    invalidatePreview();
+    const generation = previewGeneration.current;
     setPreviewStartedAt(new Date().toISOString());
+    setBusyAction("apply-preview");
     try {
-      setBusyAction("apply-preview");
-      setActionStatus("Считаю предпросмотр применения для всех включённых модулей сервисов...");
-      setTaskCenterNotice(makeNotice("warn", "Считаю предпросмотр применения для всех включённых модулей сервисов..."));
-
       const payload = await apiFetch<ServiceApplyPreviewResponse>("/api/services/apply-preview", auth);
-      if (!payload.ok) throw new Error("Сервер не завершил расчёт предпросмотра.");
+      if (generation !== previewGeneration.current) return;
+      const diff = payload.diff_vs_current_advertised;
+      const counts = [payload.current_advertised?.count, payload.final?.count, diff?.add_count, diff?.delete_count];
+      if (!payload.ok || !counts.every(value => Number.isSafeInteger(value) && value >= 0) ||
+          payload.current_advertised.count + diff.add_count - diff.delete_count !== payload.final.count) {
+        setApplyPreviewError("Сервер вернул неполный расчёт. Повторите предпросмотр.");
+        return;
+      }
       setApplyPreview(payload);
-
-      const addCount = payload.diff_vs_current_advertised?.add_count ?? 0;
-      const deleteCount = payload.diff_vs_current_advertised?.delete_count ?? 0;
-
-      setActionStatus(`Предпросмотр применения готов: добавить ${addCount}, удалить ${deleteCount}.`);
-      setTaskCenterNotice(makeNotice("ok", `Предпросмотр применения готов: добавить ${addCount}, удалить ${deleteCount}.`));
+      // The calculation writes a fresh module cache even though it does not publish.
+      void loadServices().catch(() => {});
     } catch (error) {
-      const message = error instanceof ApiError && error.status < 500
-        ? error.message : "Не удалось получить предпросмотр. Проверьте связь с сервером и повторите расчёт.";
-      setApplyPreviewError(message);
-      setActionStatus(message);
-      setTaskCenterNotice(makeNotice("bad", message));
+      if (generation !== previewGeneration.current) return;
+      setApplyPreviewError(error instanceof ApiError && error.status < 500
+        ? error.message : "Не удалось получить предпросмотр. Проверьте связь с сервером и повторите расчёт.");
     } finally {
       setBusyAction(null);
     }
   };
 
-  const applyUpdate = async () => {
-    const addCount = applyPreview?.diff_vs_current_advertised?.add_count ?? null;
-    const deleteCount = applyPreview?.diff_vs_current_advertised?.delete_count ?? null;
-
-    const warning =
-      addCount !== null && deleteCount !== null
-        ? `Текущий предпросмотр: добавить ${addCount}, удалить ${deleteCount}. `
-        : "";
-
-    if (!confirm(`${warning}Применить маршруты сейчас? Это обновит GoBGP и маршруты на MikroTik.`)) {
-      setActionStatus("Применение маршрутов отменено.");
-      setTaskCenterNotice(makeNotice("info", "Применение маршрутов отменено."));
-      return;
-    }
-
-    try {
-      setBusyAction("apply-update");
-      setActionStatus("Ставлю применение маршрутов в очередь задач...");
-      setTaskCenterNotice(makeNotice("warn", "Ставлю применение маршрутов в очередь задач..."));
-
-      const payload = await apiFetch<JobStartResponse>("/api/update/job", auth, {
-        method: "POST"
-      });
-
-      setJobs((current) => [payload.job, ...current.filter((job) => job.id !== payload.job.id)]);
-      await Promise.allSettled([loadJobs(), loadServices(), onRefresh()]);
-
-      setActionStatus(
-        payload.deduplicated
-          ? "Применение маршрутов уже выполняется."
-          : "Применение маршрутов запущено в фоне. Статус смотри в «Центре задач»."
-      );
-      setTaskCenterNotice(
-        makeNotice(
-          payload.deduplicated ? "info" : "ok",
-          payload.deduplicated
-            ? "Применение маршрутов уже выполняется."
-            : "Применение маршрутов запущено в фоне. Статус смотри в «Центре задач»."
-        )
-      );
-    } catch (error) {
-      setActionStatus(error instanceof Error ? error.message : String(error));
-      setTaskCenterNotice(makeNotice("bad", error instanceof Error ? error.message : String(error)));
-    } finally {
-      setBusyAction(null);
-    }
+  const modulesDisabled = applyPreview?.service_routes_enabled === false ||
+    String(data.diagnostics?.safe_env?.SERVICE_ROUTES_ENABLED).toLowerCase() === "false";
+  const pendingExclusions = schedule?.schedule_state === "exclusions";
+  const applyBlocked = blocked || publication !== "publishing" || !!applyPreviewError || modulesDisabled || pendingExclusions;
+  const applyUpdate = () => {
+    if (applyBlocked) return;
+    const diff = applyPreview?.diff_vs_current_advertised;
+    const estimate = diff
+      ? `По предпросмотру: добавить ${diff.add_count}, удалить ${diff.delete_count}. Итог может измениться при новом сборе.`
+      : "Изменения не рассчитаны. Продолжить без предпросмотра?";
+    if (!confirm(`Применить маршруты? Сервер заново соберёт базу и включённые модули и обновит маршруты в GoBGP.\n\n${estimate}`)) return;
+    void submitJob("apply-update", "/api/update/job");
   };
 
-  const addCount = applyPreview?.diff_vs_current_advertised?.add_count ?? 0;
-  const deleteCount = applyPreview?.diff_vs_current_advertised?.delete_count ?? 0;
-  const previewTone = addCount > 300 || deleteCount > 100 ? "bad" : addCount > 50 || deleteCount > 20 ? "warn" : "ok";
-  const diagnosticsTone = cacheErrors > 0 ? "bad" : cacheWarnings > 0 ? "warn" : "ok";
-  const activeApplyJob = getActiveJobByKey("route_update:manual");
-  const previewTaskJob: PortalJob | null =
-    previewStartedAt && (busyAction === "apply-preview" || applyPreview || applyPreviewError)
-      ? {
-          id: "local-service-apply-preview",
-          kind: "service_apply_preview",
-          key: "service_apply_preview",
-          title: "Предпросмотр маршрутов модулей",
-          status: busyAction === "apply-preview" ? "running" : applyPreviewError ? "failed" : "succeeded",
-          stage: busyAction === "apply-preview" ? "Расчёт предпросмотра" : applyPreviewError ? "Ошибка" : "Готово",
-          progress_percent: applyPreview ? 100 : undefined,
-          created_at: previewStartedAt,
-          started_at: previewStartedAt,
-          error: applyPreviewError,
-          duration_seconds: null,
-          result_summary: {
-            final_count: applyPreview?.final?.count ?? "—",
-            added: addCount,
-            deleted: deleteCount
-          }
-        }
-      : null;
-  const latestJobs = (previewTaskJob ? [previewTaskJob, ...taskCenterJobs] : taskCenterJobs).slice(0, 4);
+  const cacheKnown = cache?.service_stats != null && cache.ok !== false;
+  const previewing = busyAction === "apply-preview";
+  const recent = completed[0];
+  const showLatest = !awaitingJobs && !updating && !applyPreview && !applyPreviewError && !!recent;
+  const history = completed.slice(showLatest ? 1 : 0, (showLatest ? 1 : 0) + 10);
+  const pending = busyAction === "apply-update" || busyAction?.startsWith("source-refresh:") || busyAction === "candidate-refresh";
+  const candidateError = candidates?.sources?.find(item => item.error)?.error;
 
   return (
     <motion.div className="dashboard services-page" initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }}>
-      <div className="service-top-grid">
-        <div className="compact-summary-grid service-top-summary-grid">
-          <MetricCard label="Модулей сервисов" value={catalog.length} note="каталог модулей сервисов" />
-          <MetricCard label="Включено" value={`${enabledCount}/${catalog.length}`} note="выбрано пользователем" tone="ok" />
-          <MetricCard
-            label="Маршруты модулей сервисов"
-            value={applyPreview?.services?.route_count ?? cacheRouteCount ?? "—"}
-            note={applyPreview ? "после предпросмотра" : "расчёт без применения"}
-            tone="blue"
-          />
-          <MetricCard
-            label="Диагностика"
-            value={`${cacheErrors} / ${cacheWarnings}`}
-            note="ошибки / предупреждения"
-            tone={diagnosticsTone}
-          />
-        </div>
-
-        <div className="panel-card compact-panel service-runtime-panel">
-          <div className="panel-title">
-            <div>
-              <h2>Текущий расчёт модулей сервисов</h2>
-              <div className="panel-subtitle">
-                Это расчёт backend без применения маршрутов. Он помогает понять, что дадут включённые модули сервисов прямо сейчас.
-              </div>
-            </div>
-            <span className={`pill ${cache?.ok === false ? "bad" : "ok"}`}>
-              {cache?.ok === false ? "ошибка" : "рассчитано"}
-            </span>
-          </div>
-
-          <div className="service-runtime-grid">
-            <div>
-              <span>До агрегации</span>
-              <strong>{formatServiceNumber(cache?.unique_before_aggregation)}</strong>
-            </div>
-            <div>
-              <span>После агрегации</span>
-              <strong>{formatServiceNumber(cacheRouteCount)}</strong>
-            </div>
-            <div>
-              <span>Агрегация</span>
-              <strong>{cache?.aggregate ? "включена" : "выключена"}</strong>
-            </div>
-            <div>
-              <span>Изменения при применении</span>
-              <strong>+{addCount} / -{deleteCount}</strong>
-            </div>
-          </div>
-        </div>
+      <div className="module-strip">
+        <button type="button" onClick={() => showCatalog("enabled")} disabled={!services}>
+          <span>Включено модулей <IconArrowUpRight size={15}/></span>
+          <strong>{services ? `${enabledCount} из ${catalog.length}` : "—"}</strong>
+          <small>Каталог модулей</small>
+        </button>
+        <button type="button" onClick={() => showCatalog("routes-desc")} disabled={!services}>
+          <span>Маршруты модулей <IconArrowUpRight size={15}/></span>
+          <strong>{formatCount(cacheRouteCount)}</strong>
+          <small>{cache?.time ? `Расчёт: ${formatDate(cache.time)}` : "Нет даты расчёта"}</small>
+        </button>
+        <button type="button" onClick={() => showCatalog("issues")} disabled={!services}>
+          <span>Диагностика <IconArrowUpRight size={15}/></span>
+          <strong className={cache?.ok === false || cacheErrors ? "task-error" : cacheWarnings ? "task-warning" : ""}>
+            {cache?.ok === false ? "Сбой расчёта" : cacheKnown ? formatRuUnit(cacheErrors, "ошибка", "ошибки", "ошибок") : "Нет данных"}
+          </strong>
+          <small>{cacheKnown ? formatRuUnit(cacheWarnings, "предупреждение", "предупреждения", "предупреждений") : "Последний расчёт"}</small>
+        </button>
+        <button type="button" onClick={onOpenAutoUpdate}>
+          <span>Автосбор маршрутов <IconClock size={15}/></span>
+          <strong>{schedule ? schedule.enabled ? formatDurationSeconds(schedule.interval_seconds) : "Выключен" : "Нет данных"}</strong>
+          <small>{schedule?.enabled && (schedule.next_run_at || schedule.schedule_state) ? routeScheduleLabel(schedule) : "Настройки расписания"}</small>
+        </button>
       </div>
 
-      <div className="service-management-grid">
-        <div className="panel-card compact-panel service-jobs-panel">
-          <div className="panel-title source-actions-title">
-            <div>
-              <h2>Центр задач</h2>
-              <div className="panel-subtitle">
-                Фоновые операции обновления источников и применения маршрутов. Активные задачи обновляются автоматически.
-              </div>
-            </div>
-
-            <span className={`pill ${activeModuleJobCount > 0 ? "warn" : "ok"}`}>
-              {activeModuleJobCount > 0 || busyAction === "apply-preview" ? `в работе: ${activeModuleJobCount + Number(busyAction === "apply-preview")}` : "нет задач"}
-            </span>
-
-            <div className="source-actions-toolbar">
-              <HelpButton
-                className="ghost-button"
-                disabled={busyAction === "apply-preview" || busyAction === "apply-update" || Boolean(activeApplyJob)}
-                onClick={loadApplyPreview}
-                helpLabel="Что делает предпросмотр применения модулей сервисов"
-                helpText={SERVICE_PREVIEW_HELP}
-              >
-                Предпросмотр маршрутов модулей
-              </HelpButton>
-
-              <HelpButton
-                className="primary-button"
-                disabled={busyAction === "apply-preview" || busyAction === "apply-update" || Boolean(activeApplyJob)}
-                onClick={applyUpdate}
-                helpLabel="Что делает применение маршрутов модулей сервисов"
-                helpText={SERVICE_APPLY_HELP}
-              >
-                Применить маршруты модулей
-              </HelpButton>
+      <div className="module-operations">
+        <section className="service-jobs-panel" aria-label="Центр задач" ref={tasksRef} tabIndex={-1}>
+          <div className="task-line">
+            <h2>Центр задач</h2>
+            <div className="task-sync">
+              {offline ? "Нет свежего статуса" : checkedAt && `Проверено в ${formatDate(checkedAt).split(",")[0]}`}
+              <button type="button" className="task-refresh" aria-label="Обновить статус задач" disabled={checking}
+                title="Обновить статус задач" onClick={() => {
+                  void check();
+                  if (serviceLoadError || candidateLoadFailed || scheduledRun || publication === "unknown") refreshData();
+                }}>
+                <IconRefresh size={17} aria-hidden="true"/>
+              </button>
             </div>
           </div>
 
-          <div className="service-jobs-list">
-            {taskCenterNotice && (
-              <div key={taskCenterNotice.pulseKey} className={`service-inline-notice service-task-notice ${taskCenterNotice.tone}`}>
-                <span>{taskCenterNotice.text}</span>
-              </div>
-            )}
+          {publication !== "publishing" && (
+            <div className="task-warning" role="status">{publication === "unknown"
+              ? "Нет данных о публикации BGP. Применение недоступно."
+              : publication === "paused"
+              ? "Публикация BGP приостановлена. Доступен только предпросмотр маршрутов."
+              : "Состояние паузы BGP не подтверждено. Применение недоступно."}</div>
+          )}
+          {modulesDisabled && applyPreview?.service_routes_enabled !== false &&
+            <div className="task-warning" role="status">Публикация модулей отключена на сервере.</div>}
+          {pendingExclusions && <div className="task-warning" role="status">Сначала завершите изменение исключений в разделе «Маршруты».</div>}
+          {serviceLoadError && <div role="alert" className="task-error">Нет свежих данных модулей. Обновите статус перед расчётом.</div>}
+          {offline ? (
+            <div className="task-warning" role="alert">
+              {issue === "unconfirmed" ? "Сервер не подтвердил статус задачи. Не запускайте её повторно."
+                : activeJobs.length ? "Показан последний известный этап." : "Не удалось проверить задачи."} Проверка повторится автоматически.
+              <button type="button" disabled={checking} className="task-retry" onClick={check}>Проверить сейчас</button>
+            </div>
+          ) : !jobs ? <div role="status">Проверяем состояние задач…</div> : null}
+          {taskCenterNotice && <div className={`task-notice ${taskCenterNotice.tone}`} role="status">{taskCenterNotice.text}</div>}
 
-            {latestJobs.map((job) => {
-              const tone = jobTone(job.status);
-              const progress = Math.max(0, Math.min(100, Number(job.progress_percent ?? 0)));
-              const routeTask = job.kind === "service_apply_preview" || job.kind === "route_update";
-              const activeRouteTask = routeTask && job.status === "running";
-
-              return (
-                <div className={`service-job-row ${tone}`} key={job.id}>
-                  <div className="service-job-main">
-                    <strong>{job.title ?? job.kind ?? job.id}</strong>
-                    <span>{job.stage ?? jobStatusLabel(job.status)} · {job.started_at ? formatDate(job.started_at) : formatDate(job.created_at)}</span>
-                  </div>
-
-                  {activeRouteTask ? <RouteTaskProgress job={job} pollingFailed={jobPollingFailed} /> :
-                    <div className="service-job-progress" aria-hidden="true">
-                      <span style={{ width: `${routeTask && job.status === "failed" ? 0 : progress}%` }} />
-                    </div>}
-
-                  <div className="service-job-meta">
-                    <span className={`pill tiny ${tone}`}>{jobStatusLabel(job.status)}</span>
-                    {!jobIsActive(job) && job.status !== "failed" && <span>{jobSummaryText(job)}</span>}
-                    {job.duration_seconds !== null && job.duration_seconds !== undefined && (
-                      <span>{formatHistoryDuration(job.duration_seconds)}</span>
-                    )}
-                    {job.cancellable === true && (
-                      <button
-                        className="small-action-button service-job-cancel-button"
-                        disabled={busyAction === `job-cancel:${job.id}`}
-                        onClick={() => cancelJob(job.id)}
-                        type="button"
-                      >
-                        Остановить
-                      </button>
-                    )}
-                  </div>
-
-                  {job.error && <div className="history-error-text">{job.error}</div>}
-                </div>
-              );
-            })}
-
-          </div>
-
-          {applyPreview && (
-            <div className={`service-preview-box ${previewTone}`}>
-              <div>
-                <span>База</span>
-                <strong>{applyPreview.base?.count ?? "—"}</strong>
+          {scheduledRun && <div className="task-live" role="status">
+            <strong>Идёт сбор маршрутов по расписанию</strong>
+            <span>Ручной запуск будет доступен после завершения сбора.</span>
+          </div>}
+          {previewing && (
+            <div className="task-live">
+              <strong>Расчёт изменений маршрутов</strong>
+              <RouteTaskProgress job={{ id: "preview", kind: "service_apply_preview", title: "Предпросмотр маршрутов модулей", started_at: previewStartedAt }} pollingFailed={false} />
+            </div>
+          )}
+          {pending && <div role="status">Ждём подтверждения запуска…</div>}
+          {activeJobs.map(job => (
+            <div className="service-job-row task-live" key={job.id}>
+              <div className="task-line">
+                <strong>{job.title || "Задача модулей"}</strong>
+                <span className="task-warning">{offline ? "Статус не подтверждён" : jobStatusLabel(job.status)}</span>
               </div>
-              <div>
-                <span>Маршруты модулей сервисов</span>
-                <strong>{applyPreview.services?.route_count ?? "—"}</strong>
-              </div>
-              <div>
-                <span>Покрыто базой</span>
-                <strong>{applyPreview.services?.covered_by_base_count ?? "—"}</strong>
-              </div>
-              <div>
-                <span>Не покрыто</span>
-                <strong>{applyPreview.services?.not_covered_by_base_count ?? "—"}</strong>
-              </div>
-              <div>
-                <span>Сейчас</span>
-                <strong>{applyPreview.current_advertised?.count ?? "—"}</strong>
-              </div>
-              <div>
-                <span>Итог</span>
-                <strong>{applyPreview.final?.count ?? "—"}</strong>
-              </div>
-              <div>
-                <span>Добавить</span>
-                <strong>+{addCount}</strong>
-              </div>
-              <div>
-                <span>Удалить</span>
-                <strong>-{deleteCount}</strong>
+              {job.stage && <span>{job.stage}</span>}
+              {job.status === "running" && issue !== "unconfirmed" && <RouteTaskProgress job={job} pollingFailed={offline}/>}
+              {job.status === "queued" && job.cancellable && (
+                <button className="small-action-button" type="button" disabled={offline || !!busyAction}
+                  onClick={() => submitJob(`job-cancel:${job.id}`, `/api/jobs/${encodeURIComponent(job.id)}/cancel`)}>Отменить до запуска</button>
+              )}
+            </div>
+          ))}
+          {applyPreviewError && <div className="service-job-row bad task-error" role="alert">{applyPreviewError}</div>}
+          {applyPreview && <ModulePreview preview={applyPreview}/>}
+          {showLatest && <div className="task-last" role="status">
+            <span>Последняя ручная операция</span>
+            <ModuleJobResult job={recent}/>
+          </div>}
+          {!blocked && !recent && !applyPreviewError && !applyPreview && (
+            <div className="task-idle">
+              <IconRoute size={26} stroke={1.6} aria-hidden="true"/>
+              <div><strong>{publication === "publishing" && data.ready?.advertised_count != null
+                ? `Опубликовано маршрутов: ${publishedTotal(data)}` : "Можно проверить изменения"}</strong>
+                <span>Предпросмотр покажет, какие маршруты добавятся и какие уйдут. Публикация не изменится.</span>
               </div>
             </div>
           )}
-
-          {applyPreview && (addCount > 50 || deleteCount > 20) && (
-            <div className="error-box">
-              Внимание: большой diff. Перед применением проверь списки добавления/удаления и убедись, что не включён слишком широкий модуль.
-            </div>
+          <div className="task-actions">
+            <HelpButton className={applyPreview && !applyBlocked ? "ghost-button" : "primary-button"} disabled={blocked}
+              label="Предпросмотр маршрутов модулей"
+              onClick={loadApplyPreview} helpLabel="Предпросмотр маршрутов модулей" helpText={SERVICE_PREVIEW_HELP}>
+              <IconSearch size={16} aria-hidden="true"/>Предпросмотр
+            </HelpButton>
+            <HelpButton className={applyPreview && !applyBlocked ? "primary-button" : "ghost-button"} disabled={applyBlocked}
+              label="Применить маршруты модулей"
+              onClick={applyUpdate} helpLabel="Применение маршрутов модулей" helpText={SERVICE_APPLY_HELP}>
+              <IconArrowsExchange size={17} aria-hidden="true"/>Применить маршруты
+            </HelpButton>
+          </div>
+          {history.length > 0 && (
+            <details className="task-disclosure task-history">
+              <summary><IconChevronRight size={15}/><IconHistory size={16}/> {showLatest ? "Предыдущие операции" : "Завершённые операции"} · {history.length}</summary>
+              {history.map(job => <ModuleJobResult key={job.id} job={job}/>)}
+            </details>
           )}
-        </div>
+        </section>
 
-        <div className="panel-card compact-panel service-refresh-panel">
-          <div className="panel-title source-actions-title">
-            <div>
-              <h2>Обновление данных модулей</h2>
-              <div className="panel-subtitle">
-                Geosite и GeoIP/IP ranges обновляют исходные данные, из которых модули сервисов считают маршруты. Само обновление не меняет GoBGP RIB.
-              </div>
-            </div>
+        <section className="module-feeds" aria-label="Данные модулей">
+          <div className="task-line"><h2>Данные модулей</h2>
+            <InfoTip label="Справка: обновление данных модулей" text={SERVICE_SOURCE_AUTO_HELP}/>
           </div>
-
-          <div className="service-refresh-list">
-            {sourceRefreshSources.map((source) => {
-              const autoAction = `source-auto:${source.kind}`;
-              const refreshAction = `source-refresh:${source.kind}`;
-              const activeRefreshJob = getActiveJobByKey(`service_source_refresh:${source.kind}`);
-              const lastStatus = source.last_status;
-              const sourceTone = lastStatus?.ok === false ? "bad" : lastStatus?.warnings_count ? "warn" : "ok";
-
-              return (
-                <div className={`service-refresh-row ${sourceTone}`} key={source.kind}>
-                  <div className="service-refresh-main">
-                    <strong>{source.label}</strong>
-                    <span>{source.description}</span>
-                  </div>
-
-                  <div className="service-refresh-stats">
-                    <span>Провайдеров: {lastStatus?.providers_checked ?? "—"}</span>
-                    <span>Маршрутов: {formatServiceNumber(lastStatus?.accepted)}</span>
-                    <span>Ошибки/предупр.: {lastStatus?.errors_count ?? 0}/{lastStatus?.warnings_count ?? 0}</span>
-                    <span>Последнее: {source.last_refresh ? formatDate(source.last_refresh) : "ещё не было"}</span>
-                  </div>
-
-                  <div className="service-refresh-actions">
-                    <HelpButton
-                      className={`small-action-button service-auto-toggle ${source.auto ? "active" : ""}`}
-                      disabled={busyAction === autoAction}
-                      onClick={() => setSourceRefreshAuto(source.kind, !source.auto)}
-                      helpLabel={`Автообновление ${source.label}`}
-                      helpText={SERVICE_SOURCE_AUTO_HELP}
-                    >
-                      Авто
-                    </HelpButton>
-                    <HelpButton
-                      className="small-action-button"
-                      disabled={busyAction === refreshAction || Boolean(activeRefreshJob)}
-                      onClick={() => runSourceRefresh(source.kind, source.label)}
-                      helpLabel={`Ручное обновление ${source.label}`}
-                      helpText={SERVICE_SOURCE_REFRESH_HELP}
-                    >
-                      {activeRefreshJob ? "Выполняется" : "Обновить вручную"}
-                    </HelpButton>
-                  </div>
-                </div>
-              );
-            })}
-
-            <div className={`service-refresh-row ${candidates?.ok === false ? "bad" : "ok"}`}>
-              <div className="service-refresh-main">
-                <strong>Каталог найденных сервисов</strong>
-                <span>Сканирование Geosite и список кандидатов для добавления в каталог модулей.</span>
-              </div>
-
-              <div className="service-refresh-stats">
-                <span>Всего: {formatServiceNumber(candidates?.total_count)}</span>
-                <span>Доступно: {formatServiceNumber(candidates?.importable_count)}</span>
-                <span>В каталоге: {formatServiceNumber(candidates?.existing_count)}</span>
-                <span>Последнее: {candidates?.last_refresh ? formatDate(candidates.last_refresh) : "ещё не было"}</span>
-              </div>
-
-              <div className="service-refresh-actions">
-                <HelpButton
-                  className={`small-action-button service-auto-toggle ${candidates?.auto !== false ? "active" : ""}`}
-                  disabled={busyAction === "candidate-auto"}
-                  onClick={() => setCandidateAuto(!(candidates?.auto !== false))}
-                  helpLabel="Автообновление каталога найденных сервисов"
-                  helpText={SERVICE_SOURCE_AUTO_HELP}
-                >
-                  Авто
-                </HelpButton>
-                <HelpButton
-                  className="small-action-button"
-                  disabled={busyAction === "candidate-refresh" || Boolean(getActiveJobByKey("service_candidates_refresh:v2fly"))}
-                  onClick={refreshCandidateCatalog}
-                  helpLabel="Что делает обновление каталога найденных сервисов"
-                  helpText={SERVICE_CANDIDATE_REFRESH_HELP}
-                >
-                  {getActiveJobByKey("service_candidates_refresh:v2fly") ? "Выполняется" : "Обновить вручную"}
-                </HelpButton>
-              </div>
+          <span>Обновление данных не меняет опубликованные маршруты.</span>
+          {sourceRefreshSources.map(source => {
+            const status = source.last_status;
+            return (
+              <ModuleDataRow key={source.kind} label={source.label} auto={source.auto} updated={source.last_refresh}
+                failed={status?.ok === false || !!status?.errors_count} warning={status?.ok !== false && !status?.errors_count && !!status?.warnings_count}
+                active={activeJobs.some(job => job.key === `service_source_refresh:${source.kind}`)}
+                disabled={blocked}
+                toggle={() => setSourceRefreshAuto(source.kind, !source.auto)}
+                refresh={() => submitJob(`source-refresh:${source.kind}`, `/api/services/source-refresh/${encodeURIComponent(source.kind)}/job`)}>
+                {source.description && <span className="feed-description">{source.description}</span>}
+                <span>Проверено источников: {formatCount(status?.providers_checked)}</span>
+                <span>Маршрутов: {formatCount(status?.accepted)}</span>
+                <span>Ошибок: {formatCount(status?.errors_count)}</span>
+                <span>Предупреждений: {formatCount(status?.warnings_count)}</span>
+                {status?.errors?.[0] && <span className="task-error feed-description">{status.errors[0]}</span>}
+              </ModuleDataRow>
+            );
+          })}
+          {candidateLoadFailed && <div className="task-error" role="alert">Нет свежих данных найденных сервисов.</div>}
+          {candidates && <ModuleDataRow label="Поиск новых сервисов" auto={candidates.auto} updated={candidates.last_refresh}
+            active={activeJobs.some(job => job.kind === "service_candidates_refresh")}
+            failed={!candidates.ok || !!candidateError}
+            disabled={blocked || candidateLoadFailed}
+            toggle={() => setCandidateAuto(!candidates.auto)}
+            refresh={() => submitJob("candidate-refresh", "/api/services/candidates/refresh/job")}>
+            <span className="feed-description">Поиск в Geosite не включает найденные сервисы автоматически.</span>
+            <span>Всего: {formatCount(candidates.total_count)}</span>
+            <span>Доступно: {formatCount(candidates.importable_count)}</span>
+            <span>В каталоге: {formatCount(candidates.existing_count)}</span>
+            {candidateError && <span className="task-error feed-description">{candidateError}</span>}
+          </ModuleDataRow>}
+          {!candidates && !candidateLoadFailed && <span>Загрузка данных…</span>}
+          {cache && <details className="task-disclosure">
+            <summary><IconChevronRight size={15}/>Как объединены маршруты</summary>
+            <div className="task-figures">
+              <span>До агрегации: {formatCount(cache.unique_before_aggregation)}</span>
+              <span>После: {formatCount(cacheRouteCount)}</span>
+              <span>Агрегация: {cache.aggregate == null ? "нет данных" : cache.aggregate ? "включена" : "выключена"}</span>
             </div>
-          </div>
-        </div>
+          </details>}
+        </section>
       </div>
 
-      <div className="service-library-grid">
-      <div className="panel-card compact-panel service-candidates-panel">
-        <div className="panel-title">
-          <div>
-            <h2>Найденные сервисы</h2>
-            <div className="panel-subtitle">
-              Автоматический каталог кандидатов из Geosite и исключённых модулей. Добавление переносит сервис в рабочий каталог, но не включает маршруты автоматически.
-            </div>
-          </div>
-          <span className="pill">
-            {filteredCandidates.length}/{candidateCatalog.length}
-          </span>
+      <div className="panel-card compact-panel module-library" ref={catalogRef} tabIndex={-1}>
+        <div className="module-views" role="group" aria-label="Списки сервисов">
+          <button type="button" aria-pressed={!discovery} onClick={() => setDiscovery(false)}>
+            <IconApps size={17} aria-hidden="true"/>Каталог модулей <span>{services ? catalog.length : "—"}</span>
+          </button>
+          <button type="button" aria-pressed={discovery} onClick={() => setDiscovery(true)}>
+            <IconSearch size={17} aria-hidden="true"/>Найденные сервисы <span>{candidates ? candidateCatalog.length : "—"}</span>
+          </button>
         </div>
+      <div className="service-candidates-panel" hidden={!discovery}>
+        <div className="panel-subtitle">Новые сервисы добавляются в каталог выключенными.</div>
 
         {candidateNotice && (
           <div key={candidateNotice.pulseKey} className={`service-inline-notice ${candidateNotice.tone}`}>
@@ -6053,6 +5854,7 @@ function ServicesPage({
           </div>
         )}
 
+        {candidateCatalog.length > 0 && <>
         <div className="service-filter-bar">
           <label className="route-search-field service-search-field">
             <IconSearch size={17} stroke={2} />
@@ -6076,12 +5878,12 @@ function ServicesPage({
           </label>
         </div>
 
-        <div className="service-candidate-status">
+        {candidates && <div className="service-candidate-status">
           <span>Источник: {candidates?.sources?.[0]?.name ?? "v2fly/domain-list-community"}</span>
           <span>Последнее: {candidates?.last_refresh ? formatDate(candidates.last_refresh) : "ещё не было"}</span>
-          <span>Авто: {candidates?.auto === false ? "выключено" : `каждые ${formatDurationSeconds(candidates?.auto_interval_seconds ?? 86400)}`}</span>
+          <span>Авто: {candidates.auto == null ? "нет данных" : candidates.auto ? "включено" : "выключено"}</span>
           {candidates?.sources?.[0]?.error && <span className="bad">Ошибка источника: {candidates.sources[0].error}</span>}
-        </div>
+        </div>}
 
         <div className="service-category-toolbar">
           <div className="service-category-filter" aria-label="Фильтр кандидатов по типу сервиса">
@@ -6116,7 +5918,6 @@ function ServicesPage({
           <div className="service-grid service-compact-grid service-candidate-grid">
             {pagedCandidates.map((candidate) => {
               const riskTone = candidateRiskTone(candidate);
-              const importAction = `candidate-import:${candidate.id}`;
               const candidateStatusLabel = candidate.restorable
                 ? "Был в каталоге"
                 : candidate.importable === false
@@ -6179,7 +5980,7 @@ function ServicesPage({
                     </HelpButton>
                     <HelpButton
                       className={candidate.importable === false ? "small-action-button" : "small-action-button candidate-add-button"}
-                      disabled={candidate.importable === false || busyAction === importAction}
+                      disabled={candidate.importable === false || blocked || candidateLoadFailed}
                       onClick={() => importCandidate(candidate)}
                       helpLabel="Что значит добавить найденный сервис"
                       helpText={SERVICE_CANDIDATE_IMPORT_HELP}
@@ -6193,27 +5994,42 @@ function ServicesPage({
           </div>
         </div>
 
+        </>}
         {!filteredCandidates.length && (
           <div className="route-empty-state service-empty-state">
-            Кандидаты не найдены. Запусти «Обновить каталог» или измени фильтр.
+            {candidateLoadFailed || candidateError || candidates?.ok === false
+              ? "Не удалось получить список найденных сервисов."
+              : !candidates ? "Получаем список сервисов…"
+              : candidateCatalog.length ? "Нет совпадений по заданным фильтрам."
+              : candidates.last_refresh ? "Новых сервисов не найдено." : "Поиск новых сервисов ещё не выполнялся."}
+            {candidateCatalog.length ? (
+              <button type="button" className="ghost-button" onClick={() => { setCandidateCategory("all"); setCandidateQuery(""); }}>
+                Сбросить фильтры
+              </button>
+            ) : candidateLoadFailed ? (
+              <button type="button" className="ghost-button" onClick={() => void loadCandidates().catch(() => {})}>Повторить загрузку</button>
+            ) : candidates && (
+              <button type="button" className="ghost-button" disabled={blocked}
+                onClick={() => submitJob("candidate-refresh", "/api/services/candidates/refresh/job")}>
+                <IconRefresh size={16}/>Поиск новых сервисов
+              </button>
+            )}
           </div>
         )}
       </div>
 
-      <div className="panel-card compact-panel service-catalog-panel">
-        <div className="panel-title">
-          <div>
-            <h2>Каталог модулей сервисов</h2>
-            <div className="panel-subtitle">
-              Поиск, фильтрация по типу и компактный список модулей. Подробные провайдеры и маршруты открываются через «Параметры».
-            </div>
-          </div>
-          <span className="pill">{filteredCatalog.length}/{catalog.length}</span>
-        </div>
+      <div className="service-catalog-panel" hidden={discovery}>
+        <div className="panel-subtitle">Изменения вступят в силу при следующем применении маршрутов.</div>
 
         {catalogNotice && (
           <div key={catalogNotice.pulseKey} className={`service-inline-notice ${catalogNotice.tone}`}>
             {catalogNotice.text}
+            {catalogNotice.tone === "warn" && !busyAction && (
+              <button type="button" className="task-retry" onClick={() => {
+                tasksRef.current?.focus({ preventScroll: true });
+                tasksRef.current?.scrollIntoView({ block: "nearest" });
+              }}>К задачам</button>
+            )}
           </div>
         )}
 
@@ -6241,11 +6057,6 @@ function ServicesPage({
           </label>
         </div>
 
-        <div className="service-candidate-status service-catalog-status">
-          <span>Каталог: пользовательский</span>
-          <span>Включено: {enabledCount}/{catalog.length}</span>
-          <span>Расчёт: {formatServiceNumber(cacheRouteCount)} маршрутов</span>
-        </div>
 
         <div className="service-category-toolbar">
           <div className="service-category-filter" aria-label="Фильтр по типу сервиса">
@@ -6291,8 +6102,6 @@ function ServicesPage({
           const runtimeWarnings = countServiceWarnings(runtime);
           const runtimeErrors = countServiceErrors(runtime);
           const providersToRender = runtime?.providers ?? service.providers ?? [];
-          const toggleAction = `toggle:${service.id}`;
-          const previewAction = `preview:${service.id}`;
           const routeCount = serviceRouteCount(runtime);
           const coverage = serviceCoverageProfile(service, runtime);
 
@@ -6360,7 +6169,7 @@ function ServicesPage({
 
                 <HelpButton
                   className="small-action-button service-catalog-action-button"
-                  disabled={busyAction === previewAction}
+                  disabled={updating}
                   onClick={() => previewService(service.id)}
                   helpLabel="Что делает предпросмотр одного модуля"
                   helpText={SERVICE_RESOLVE_HELP}
@@ -6370,7 +6179,7 @@ function ServicesPage({
 
                 <HelpButton
                   className="small-action-button service-catalog-action-button"
-                  disabled={busyAction === toggleAction}
+                  disabled={blocked}
                   onClick={() => setServiceEnabled(service.id, !enabled)}
                   helpLabel="Что значит включить или выключить модуль"
                   helpText={SERVICE_TOGGLE_HELP}
@@ -6380,7 +6189,7 @@ function ServicesPage({
 
                 <HelpButton
                   className="danger-button service-remove-button service-catalog-action-button"
-                  disabled={busyAction === `remove:${service.id}`}
+                  disabled={blocked}
                   onClick={() => removeServiceFromCatalog(service)}
                   helpLabel={`Исключить модуль ${service.id}`}
                   helpText={`Исключение из каталога:
@@ -6398,9 +6207,16 @@ function ServicesPage({
           </div>
         </div>
 
-        {!filteredCatalog.length && (
+        {!filteredCatalog.length && !serviceLoadError && (
           <div className="route-empty-state service-empty-state">
-            По текущему поиску и фильтрам модули сервисов не найдены.
+            {!services ? "Загрузка каталога…" : catalog.length ? "Нет совпадений по заданным фильтрам." : "В каталоге пока нет модулей."}
+            {services && (catalog.length ? (
+              <button type="button" className="ghost-button" onClick={() => { setServiceCategory("all"); setServiceQuery(""); }}>
+                Сбросить фильтры
+              </button>
+            ) : (
+              <button type="button" className="ghost-button" onClick={() => setDiscovery(true)}>Найденные сервисы</button>
+            ))}
           </div>
         )}
       </div>
@@ -6490,7 +6306,7 @@ function ServicesPage({
               </button>
               <HelpButton
                 className={selectedCandidate.importable === false ? "small-action-button" : "small-action-button candidate-add-button"}
-                disabled={selectedCandidate.importable === false || busyAction === `candidate-import:${selectedCandidate.id}`}
+                disabled={selectedCandidate.importable === false || blocked || candidateLoadFailed}
                 onClick={() => importCandidate(selectedCandidate)}
                 helpLabel="Что значит добавить найденный сервис"
                 helpText={SERVICE_CANDIDATE_IMPORT_HELP}
@@ -6571,7 +6387,7 @@ function ServicesPage({
           <div className="timezone-actions service-details-actions">
             <HelpButton
               className="ghost-button"
-              disabled={busyAction === `preview:${selectedService.id}`}
+              disabled={updating}
               onClick={() => previewService(selectedService.id)}
               helpLabel="Что делает предпросмотр одного модуля"
               helpText={SERVICE_RESOLVE_HELP}
@@ -6580,7 +6396,7 @@ function ServicesPage({
             </HelpButton>
             <HelpButton
               className={selectedServiceEnabled ? "ghost-button" : "primary-button"}
-              disabled={busyAction === `toggle:${selectedService.id}`}
+              disabled={blocked}
               onClick={() => setServiceEnabled(selectedService.id, !selectedServiceEnabled)}
               helpLabel="Что значит включить или выключить модуль"
               helpText={SERVICE_TOGGLE_HELP}
@@ -6589,7 +6405,7 @@ function ServicesPage({
             </HelpButton>
             <HelpButton
               className="danger-button"
-              disabled={busyAction === `remove:${selectedService.id}`}
+              disabled={blocked}
               onClick={() => removeServiceFromCatalog(selectedService)}
               helpLabel={`Исключить модуль ${selectedService.id}`}
               helpText={`Исключение из каталога:
@@ -7905,7 +7721,7 @@ export default function App() {
 
     if (activePage === "services") {
       if (!auth) return null;
-      return <ServicesPage auth={auth} onRefresh={loadData} />;
+      return <ServicesPage auth={auth} data={data} onRefresh={loadData} onOpenAutoUpdate={() => setRouteAutoUpdateOpen(true)} />;
     }
 
     if (activePage === "routes") {

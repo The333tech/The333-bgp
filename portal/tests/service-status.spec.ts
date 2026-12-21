@@ -70,8 +70,199 @@ async function installFixture(context: BrowserContext, options: { unavailable?: 
       } });
     return route.fulfill({ status: 503, body: "Unavailable in fixture" });
   });
-  return { mutations, failPreview: () => { previewFails = true; } };
+  return { mutations, services, failPreview: () => { previewFails = true; } };
 }
+
+test("unknown status blocks submission; recovery separates active jobs from past results", async ({ page, context }) => {
+  const { mutations } = await installFixture(context);
+  const running = { id: "external", kind: "route_update", title: "Текущий сбор", stage: "Сбор модулей", status: "running" };
+  const history = Array.from({ length: 5 }, (_, i) => ({
+    id: String(i), kind: "service_source_refresh", title: "Архив " + i, status: "succeeded", finished_at: calculatedAt,
+  }));
+  let state = "offline";
+  await context.route("**/backend/api/jobs?*", route => state === "offline"
+    ? route.fulfill({ status: 503 })
+    : route.fulfill({ json: { ok: true, jobs: [
+      { id: "backup", kind: "system_backup", title: "Бэкап сервера", status: "running" },
+      ...history,
+      ...(state === "missing" ? [] : [{ ...running, status: state, error: state === "failed" ? "Сбой источника" : null,
+        finished_at: state === "failed" ? "2026-10-19T10:00:00Z" : null }])
+    ] } }));
+  await page.goto("/");
+  await page.locator(".nav-item").filter({ hasText: "Модули сервисов" }).click();
+  const panel = page.locator(".service-jobs-panel");
+  const apply = panel.getByRole("button", { name: /^Применить маршруты модулей/ });
+  await expect(panel).toContainText("Не удалось проверить задачи");
+  await expect(apply).toBeDisabled();
+  await expect(panel.locator(".task-idle")).toHaveCount(0);
+  state = "running";
+  await panel.getByRole("button", { name: "Проверить сейчас" }).click();
+  await expect(panel.getByRole("progressbar", { name: "Текущий сбор" })).toBeVisible();
+  await expect(panel).not.toContainText("Бэкап сервера");
+  await expect(panel.getByText("Архив 0")).toBeHidden();
+  await panel.locator("summary").click();
+  await expect(panel.getByText("Архив 0")).toBeVisible();
+  await expect(panel.getByRole("progressbar")).toHaveCount(1);
+  state = "missing";
+  await panel.getByRole("button", { name: "Обновить статус задач" }).click();
+  await expect(panel).toContainText("Сервер не подтвердил статус задачи");
+  await expect(apply).toBeDisabled();
+  await expect(panel.getByRole("progressbar")).toHaveCount(0);
+  state = "failed";
+  await panel.getByRole("button", { name: "Проверить сейчас" }).click();
+  await expect(panel.locator(".task-last")).toContainText("Сбой источника");
+  await expect(apply).toBeEnabled();
+  expect(mutations).toEqual([]);
+});
+
+test("preview is an estimate; dismissing apply does not publish and a module change clears the diff", async ({ page, context }) => {
+  const { services, mutations } = await installFixture(context);
+  const diff = { add_count: 2, delete_count: 1, add_first_50: ["192.0.2.1/32", "192.0.2.2/32"], delete_first_50: ["198.51.100.0/24"] };
+  await context.route("**/backend/api/services/apply-preview", route => route.fulfill({ json: {
+    ok: true, current_advertised: { count: 25 }, final: { count: 26 }, diff_vs_current_advertised: diff,
+  } }));
+  await context.route("**/backend/api/services/set-enabled", route => {
+    const { id, enabled } = route.request().postDataJSON();
+    services.state.services[id].enabled = enabled;
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.goto("/");
+  await page.locator(".nav-item").filter({ hasText: "Модули сервисов" }).click();
+  const panel = page.locator(".service-jobs-panel");
+  await expect(panel.locator(".task-idle")).toBeVisible();
+  await expect(panel.locator(".task-delta")).toHaveCount(0);
+  await panel.getByRole("button", { name: /^Предпросмотр маршрутов модулей/ }).click();
+  await expect(panel).toContainText("не применено");
+  await expect(panel.locator(".task-delta")).toContainText("+2");
+  await expect(panel.locator(".task-delta")).toContainText("−1");
+  await panel.getByText(/Состав расчёта/).click();
+  await expect(panel.getByText("198.51.100.0/24")).toBeVisible();
+  let confirmation = "";
+  page.once("dialog", dialog => { confirmation = dialog.message(); return dialog.dismiss(); });
+  await panel.getByRole("button", { name: /^Применить маршруты модулей/ }).click();
+  expect(confirmation).toContain("добавить 2, удалить 1");
+  expect(mutations).toEqual([]);
+  page.once("dialog", dialog => dialog.accept());
+  const card = page.locator(".service-catalog-panel article").filter({ hasText: "Проверенный модуль" });
+  await card.getByRole("button", { name: "Выключить", exact: true }).click();
+  await expect(card.getByRole("button", { name: "Включить", exact: true })).toBeVisible();
+  await expect(panel.locator(".task-preview")).toHaveCount(0);
+  expect(mutations).toEqual([]);
+});
+
+test("queue cancellation needs server permission and a terminal reply; stale polls cannot undo it", async ({ page, context }) => {
+  await installFixture(context);
+  const queued = { id: "sync", kind: "service_candidates_refresh", title: "Поиск", status: "queued", cancellable: true };
+  let stale = false;
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await context.route("**/backend/api/jobs?*", async route => {
+    if (stale) await delayed;
+    await route.fulfill({ json: { ok: true, jobs: [queued] } });
+  });
+  await context.route("**/backend/api/jobs/sync/cancel", route =>
+    route.fulfill({ json: { ok: true, job: { ...queued, status: "cancelled", cancellable: false } } }));
+  await page.goto("/");
+  await page.locator(".nav-item").filter({ hasText: "Модули сервисов" }).click();
+  const panel = page.locator(".service-jobs-panel");
+  const cancel = panel.getByRole("button", { name: "Отменить до запуска" });
+  await expect(cancel).toBeVisible();
+  stale = true;
+  const request = page.waitForRequest("**/backend/api/jobs?limit=30");
+  await panel.getByRole("button", { name: "Обновить статус задач" }).click();
+  await request;
+  await cancel.click();
+  await expect(panel.locator(".task-last")).toContainText("Отменено");
+  const response = page.waitForResponse("**/backend/api/jobs?limit=30");
+  release();
+  await response;
+  await expect(cancel).toHaveCount(0);
+  await expect(panel.locator(".task-last")).toContainText("Отменено");
+});
+
+test("disabled publication and incomplete previews cannot be applied; catalog search survives switching views", async ({ page, context }) => {
+  const { mutations } = await installFixture(context);
+  let complete = false;
+  await context.route("**/backend/api/services/apply-preview", route => route.fulfill({ json: complete ? {
+    ok: true, service_routes_enabled: false, current_advertised: { count: 1 }, final: { count: 1 },
+    diff_vs_current_advertised: { add_count: 0, delete_count: 0 },
+  } : { ok: true } }));
+  await page.goto("/");
+  await page.locator(".nav-item").filter({ hasText: "Модули сервисов" }).click();
+  const panel = page.locator(".service-jobs-panel");
+  const preview = panel.getByRole("button", { name: /^Предпросмотр маршрутов модулей/ });
+  const apply = panel.getByRole("button", { name: /^Применить маршруты модулей/ });
+  await preview.click();
+  await expect(panel).toContainText("неполный расчёт");
+  await expect(apply).toBeDisabled();
+  complete = true;
+  await preview.click();
+  await expect(panel).toContainText("Без изменений");
+  await expect(panel).toContainText("публикация отключена");
+  await expect(apply).toBeDisabled();
+  const input = page.getByPlaceholder("Поиск по каталогу");
+  await input.fill("Google");
+  const views = page.getByRole("group", { name: "Списки сервисов" });
+  await views.getByText("Найденные сервисы").click();
+  await expect(input).toBeHidden();
+  await expect(page.locator(".service-candidates-panel")).toContainText("ещё не выполнялся");
+  await views.getByText("Каталог модулей").click();
+  await expect(input).toHaveValue("Google");
+  await page.locator(".module-strip").getByRole("button", { name: /Диагностика/ }).click();
+  await expect(input).toHaveValue("");
+  await expect(page.locator(".service-catalog-panel select")).toHaveValue("issues");
+  expect(mutations).toEqual([]);
+});
+
+test("a completed worker cannot turn a failed source refresh green", async ({ page, context }) => {
+  const { mutations } = await installFixture(context);
+  const failed = {
+    id: "provider", kind: "service_source_refresh", title: "Обновление Geosite", status: "succeeded", stage: "Готово",
+    result_summary: { ok: false, providers_checked: 3, errors_count: 1 }, finished_at: calculatedAt,
+  };
+  await context.route("**/backend/api/jobs?*", route => route.fulfill({ json: { ok: true, jobs: [failed] } }));
+  await page.goto("/");
+  await expect(page.locator(".ops-events-card .service-job-row.bad")).toContainText("ошибка");
+  await page.locator(".nav-item").filter({ hasText: "Модули сервисов" }).click();
+  const result = page.locator(".task-last .task-result");
+  await expect(result).toContainText("Ошибок: 1");
+  await expect(result).toContainText("Не все источники обновились");
+  await expect(result).not.toContainText("Готово");
+  await page.locator(".nav-item").filter({ hasText: "История" }).click();
+  await expect(page.locator(".history-project-event.bad")).toContainText("ошибка");
+  await expect(page.locator(".history-project-event")).not.toContainText("Готово");
+  expect(mutations).toEqual([]);
+});
+
+test("scheduled collection is separate from the queue and invalidates a previous estimate", async ({ page, context }) => {
+  const { mutations } = await installFixture(context);
+  let schedule = "scheduled";
+  await context.route("**/backend/api/runtime-settings", route => route.fulfill({ json: {
+    ok: true, route_auto_update: { enabled: true, interval_minutes: 30, interval_seconds: 1800, schedule_state: schedule },
+    automatic_backup: { enabled: false, interval_days: 1, retention: 20, mode: "on_change" },
+  } }));
+  await context.route("**/backend/api/services/apply-preview", route => route.fulfill({ json: {
+    ok: true, current_advertised: { count: 10 }, final: { count: 12 },
+    diff_vs_current_advertised: { add_count: 2, delete_count: 0 },
+  } }));
+  await page.clock.install();
+  await page.goto("/");
+  await page.locator(".nav-item").filter({ hasText: "Модули сервисов" }).click();
+  const panel = page.locator(".service-jobs-panel");
+  await panel.getByRole("button", { name: /^Предпросмотр маршрутов модулей/ }).click();
+  await expect(panel.locator(".task-preview")).toBeVisible();
+  schedule = "running";
+  await page.clock.fastForward(31_000);
+  await expect(panel).toContainText("Идёт сбор маршрутов по расписанию");
+  await expect(panel.locator(".task-preview")).toHaveCount(0);
+  const apply = panel.getByRole("button", { name: /^Применить маршруты модулей/ });
+  await expect(apply).toBeDisabled();
+  schedule = "scheduled";
+  await panel.getByRole("button", { name: "Обновить статус задач" }).click();
+  await expect(apply).toBeEnabled();
+  await expect(panel.locator(".task-preview")).toHaveCount(0);
+  expect(mutations).toEqual([]);
+});
 
 test("route preview shows activity without inventing progress and stops on failure", async ({ page, context }, testInfo) => {
   await installFixture(context);

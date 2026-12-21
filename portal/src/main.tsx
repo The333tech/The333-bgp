@@ -6,6 +6,7 @@ import "./styles/globals.css";
 import "./styles/console.css";
 import "./styles/atlas.css";
 import "./styles/workspace.css";
+import "./styles/module-tasks.css";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

@@ -34,7 +34,7 @@ body :is(.primary-button, .ghost-button, .danger-button):disabled { opacity: .56
 body .danger-button { color: var(--bad); border: 1px solid #fc777747; }
 body :is(.pill, .action-status-box, .service-job-row, .preflight-mini-grid > div, .source-card-value,
     .history-entry, .ops-status-count, .ops-attention-row, .ops-module-row, .candidate-row,
-    .key-value-grid > div, .route-set-card, .service-runtime-grid > div, .community-profile-chip,
+    .key-value-grid > div, .route-set-card, .community-profile-chip,
     .mikrotik-scenario-card, .mikrotik-risk-warning, .mikrotik-confirm-row, .mikrotik-code-panel,
     .path-diagnostics, .updates-version-row, .backup-panel, .code-snippet, pre) {
   border-radius: 6px;
@@ -91,17 +91,6 @@ body :is(.table-scroll, .scroll-list, .ops-card > div, .service-scroll-shell, .h
 .workspace .source-card-actions { align-self: end; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr)); }
 .workspace .source-card-actions .source-card-button { width: 100%; }
 .workspace .source-card-actions > :first-child:nth-last-child(3) { grid-column: 1 / -1; }
-.workspace .service-refresh-list { container-type: inline-size; grid-template-columns: minmax(0, 1fr); }
-.workspace .service-refresh-actions { gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
-.workspace .service-refresh-actions .help-button { padding: 0 24px 0 10px; min-height: 34px; font-size: 12px; }
-.workspace .service-refresh-row { background-color: var(--panel-2); }
-@container (max-width: 660px) {
-  .service-refresh-row { grid-template-columns: minmax(0, 1fr); }
-  .service-refresh-actions { padding-top: 10px; border-top: 1px solid var(--border-1); }
-}
-@container (max-width: 300px) {
-  .service-refresh-actions > * { width: 100%; }
-}
 .workspace :is(.source-card.selected, .community-profile-card.enabled, .service-card.enabled, .mikrotik-scenario-card.active) {
   background: var(--panel-1); border-color: #3b685e;
 }
