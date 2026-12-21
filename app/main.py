@@ -6163,26 +6163,24 @@ def backend_index_html() -> str:
   <title>The333 Backend</title>
   <style>
     :root {
-      --bg: #090909;
-      --panel: #202020;
-      --panel-2: #2a2a2a;
-      --text: #f4f4f5;
-      --muted: #9ca3af;
-      --border: rgba(255,255,255,.11);
-      --accent: #c88616;
-      --ok: #3ddc84;
-      --warn: #f2aa2b;
-      --bad: #ff6b6b;
-      --blue: #7ec7ff;
+      --bg: #0c0e11;
+      --panel: #15181d;
+      --panel-2: #1b1f25;
+      --text: #f1f3f5;
+      --muted: #a0a9b5;
+      --border: #2b3038;
+      --accent: #ffba54;
+      --ok: #56dab0;
+      --warn: #ffc96c;
+      --bad: #ff8587;
+      --blue: #80b7ff;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       min-height: 100vh;
       color: var(--text);
-      background:
-        radial-gradient(circle at 78% 0%, rgba(200,134,22,.11), transparent 32%),
-        linear-gradient(135deg, #0b0b0c, #151515 58%, #080808);
+      background: var(--bg);
       font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       letter-spacing: 0;
     }
@@ -6204,31 +6202,28 @@ def backend_index_html() -> str:
       align-items: center;
       gap: 10px;
       color: var(--text);
-      font-size: 26px;
-      font-weight: 900;
+      font-size: 19px;
+      font-weight: 620;
       line-height: 1;
     }
-    .satellite {
-      color: var(--accent);
-      font-size: 26px;
-      line-height: 1;
-    }
+    .brand-mark { color: var(--accent); }
+    h1, h2, strong { font-weight: 620; }
+    #portalLink { color: var(--bg); background: var(--accent); }
+    #portalLink:hover { background: #ffce88; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #copyStatus:empty { display: none; }
+    .grid, .raw-grid, .top > div, .row > div { min-width: 0; }
+    .card-title { flex-wrap: wrap; }
+    .card-title h2, .metric small, .status, pre { overflow-wrap: anywhere; }
     .brand small {
       color: var(--muted);
       font-size: 16px;
-      font-weight: 850;
+      font-weight: 620;
     }
     h1 {
       margin: 20px 0 8px;
-      font-size: 44px;
-      line-height: 1.02;
-    }
-    .lead {
-      max-width: 760px;
-      margin: 0;
-      color: var(--muted);
-      font-size: 14px;
-      line-height: 1.55;
+      font-size: 26px;
+      line-height: 1.25;
     }
     .links {
       display: flex;
@@ -6243,18 +6238,19 @@ def backend_index_html() -> str:
       justify-content: center;
       padding: 0 13px;
       border: 1px solid var(--border);
-      border-radius: 14px;
+      border-radius: 8px;
       color: var(--text);
-      background: rgba(255,255,255,.065);
+      background: var(--panel-2);
       text-decoration: none;
       cursor: pointer;
       font-size: 12px;
-      font-weight: 820;
+      font-weight: 620;
       transition: border-color .16s ease, background .16s ease, transform .16s ease;
     }
+    @media (prefers-reduced-motion: reduce) { .button { transition: none; } }
     .button:hover {
-      border-color: rgba(200,134,22,.42);
-      background: rgba(200,134,22,.13);
+      border-color: rgba(255,186,84,.42);
+      background: rgba(255,186,84,.13);
       transform: translateY(-1px);
     }
     .grid {
@@ -6275,8 +6271,8 @@ def backend_index_html() -> str:
       min-width: 0;
       padding: 11px 12px;
       border: 1px solid var(--border);
-      border-radius: 16px;
-      background: rgba(255,255,255,.045);
+      border-radius: 8px;
+      background: var(--panel-2);
     }
     .ops-cell span,
     .ops-cell strong {
@@ -6288,14 +6284,14 @@ def backend_index_html() -> str:
     }
     .ops-cell span {
       color: var(--muted);
-      font-size: 10.5px;
-      font-weight: 850;
+      font-size: 12px;
+      font-weight: 620;
     }
     .ops-cell strong {
       margin-top: 5px;
       color: var(--text);
       font-size: 13px;
-      font-weight: 900;
+      font-weight: 620;
       font-variant-numeric: tabular-nums;
     }
     .main-grid {
@@ -6308,7 +6304,7 @@ def backend_index_html() -> str:
     }
     .endpoint-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 8px;
     }
     .endpoint-link {
@@ -6317,30 +6313,23 @@ def backend_index_html() -> str:
       gap: 5px;
       padding: 12px;
       border: 1px solid var(--border);
-      border-radius: 15px;
+      border-radius: 8px;
       color: var(--text);
-      background: rgba(255,255,255,.045);
+      background: var(--panel-2);
       text-decoration: none;
     }
     .endpoint-link:hover {
-      border-color: rgba(200,134,22,.42);
-      background: rgba(200,134,22,.11);
+      border-color: rgba(255,186,84,.42);
+      background: rgba(255,186,84,.11);
     }
-    .endpoint-link strong,
-    .endpoint-link span {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .endpoint-link strong { font-size: 12px; }
-    .endpoint-link span { color: var(--muted); font-size: 11px; }
+    .endpoint-link strong, .endpoint-link span { overflow-wrap: anywhere; }
+    .endpoint-link strong { color: var(--blue); font: 13px/1.35 Consolas, monospace; }
+    .endpoint-link span { color: var(--muted); font-size: 12px; }
     .card {
       min-width: 0;
       border: 1px solid var(--border);
-      border-radius: 22px;
-      background: linear-gradient(135deg, rgba(44,44,44,.94), rgba(24,24,25,.96));
-      box-shadow: 0 18px 42px rgba(0,0,0,.23);
+      border-radius: 8px;
+      background: var(--panel);
       padding: 18px;
     }
     .card.compact {
@@ -6349,7 +6338,7 @@ def backend_index_html() -> str:
     .card h2 {
       margin: 0;
       color: var(--text);
-      font-size: 18px;
+      font-size: 16px;
       line-height: 1.2;
     }
     .card-title {
@@ -6363,8 +6352,8 @@ def backend_index_html() -> str:
     .kv span {
       display: block;
       color: var(--muted);
-      font-size: 11px;
-      font-weight: 850;
+      font-size: 12px;
+      font-weight: 620;
       line-height: 1.2;
     }
     .metric strong {
@@ -6372,7 +6361,7 @@ def backend_index_html() -> str:
       margin-top: 10px;
       overflow: hidden;
       color: var(--text);
-      font-size: 30px;
+      font-size: 28px;
       line-height: 1;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -6382,7 +6371,7 @@ def backend_index_html() -> str:
       display: block;
       margin-top: 12px;
       color: var(--muted);
-      font-size: 11px;
+      font-size: 12px;
       line-height: 1.35;
     }
     .pill {
@@ -6394,18 +6383,18 @@ def backend_index_html() -> str:
       border: 1px solid var(--border);
       border-radius: 999px;
       color: var(--muted);
-      background: rgba(255,255,255,.055);
+      background: var(--panel-2);
       font-size: 12px;
-      font-weight: 840;
+      font-weight: 620;
       white-space: nowrap;
     }
     .ok { color: var(--ok) !important; }
     .warn { color: var(--warn) !important; }
     .bad { color: var(--bad) !important; }
     .blue { color: var(--blue) !important; }
-    .pill.ok { border-color: rgba(61,220,132,.26); background: rgba(61,220,132,.09); }
-    .pill.warn { border-color: rgba(242,170,43,.28); background: rgba(242,170,43,.10); }
-    .pill.bad { border-color: rgba(255,107,107,.28); background: rgba(255,107,107,.10); }
+    .pill.ok { border-color: rgba(86,218,176,.26); background: rgba(86,218,176,.09); }
+    .pill.warn { border-color: rgba(255,201,108,.28); background: rgba(255,201,108,.10); }
+    .pill.bad { border-color: rgba(255,133,135,.28); background: rgba(255,133,135,.10); }
     .kv-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -6419,8 +6408,8 @@ def backend_index_html() -> str:
       gap: 12px;
       padding: 11px 12px;
       border: 1px solid var(--border);
-      border-radius: 15px;
-      background: rgba(255,255,255,.04);
+      border-radius: 8px;
+      background: var(--panel-2);
     }
     .kv strong {
       min-width: 0;
@@ -6438,7 +6427,7 @@ def backend_index_html() -> str:
       max-height: 360px;
       overflow-y: auto;
       padding-right: 7px;
-      scrollbar-color: rgba(200,134,22,.46) rgba(255,255,255,.08);
+      scrollbar-color: rgba(255,186,84,.46) rgba(255,255,255,.08);
       scrollbar-width: thin;
     }
     .row {
@@ -6449,31 +6438,25 @@ def backend_index_html() -> str:
       align-items: center;
       padding: 11px 12px;
       border: 1px solid var(--border);
-      border-radius: 15px;
-      background: rgba(255,255,255,.04);
+      border-radius: 8px;
+      background: var(--panel-2);
     }
-    .row strong,
-    .row span {
-      display: block;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
+    .row strong, .row div span { display: block; overflow-wrap: anywhere; }
     .row strong { font-size: 13px; }
-    .row span { margin-top: 3px; color: var(--muted); font-size: 11px; }
+    .row .pill { display: inline-flex; }
+    .row div span { margin-top: 3px; color: var(--muted); font-size: 12px; }
     pre {
       max-height: 420px;
       overflow: auto;
       margin: 0;
       padding: 14px;
       border: 1px solid var(--border);
-      border-radius: 16px;
+      border-radius: 8px;
       color: #d9f1ff;
       background: rgba(0,0,0,.22);
       font: 12px/1.45 "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
       white-space: pre-wrap;
-      scrollbar-color: rgba(200,134,22,.46) rgba(255,255,255,.08);
+      scrollbar-color: rgba(255,186,84,.46) rgba(255,255,255,.08);
       scrollbar-width: thin;
     }
     .raw-grid {
@@ -6501,11 +6484,10 @@ def backend_index_html() -> str:
       font-size: 12px;
       min-height: 18px;
     }
-    .footer {
-      margin-top: 18px;
-      color: var(--muted);
-      font-size: 12px;
-      line-height: 1.45;
+    @media (max-width: 1170px) {
+      .endpoint-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .ops-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .kv { flex-wrap: wrap; gap: 6px; }
     }
     @media (max-width: 980px) {
       .top, .main-grid { grid-template-columns: 1fr; }
@@ -6517,11 +6499,11 @@ def backend_index_html() -> str:
     @media (max-width: 620px) {
       .page { width: min(100% - 24px, 1480px); padding-top: 18px; }
       .summary, .kv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .endpoint-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .endpoint-grid { grid-template-columns: 1fr; }
       .ops-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .card { border-radius: 18px; padding: 15px; }
+      .card { border-radius: 8px; padding: 15px; }
       .metric strong { font-size: 26px; }
-      h1 { font-size: 36px; }
+      h1 { font-size: 24px; }
     }
     @media (max-width: 430px) {
       .summary,
@@ -6531,7 +6513,8 @@ def backend_index_html() -> str:
       .safe-actions {
         grid-template-columns: 1fr;
       }
-      h1 { font-size: 32px; }
+      h1 { font-size: 22px; }
+      .row { grid-template-columns: 1fr; justify-items: start; }
     }
   </style>
 </head>
@@ -6539,9 +6522,10 @@ def backend_index_html() -> str:
   <main class="page">
     <section class="top">
       <div>
-        <div class="brand"><span class="satellite">🛰</span><span>The333</span><small>· Backend</small></div>
-        <h1>Backend API</h1>
-        <p class="lead">Техническая поверхность backend-сервиса: readiness, GoBGP API, файлы данных, ресурсы, фоновые задачи и быстрые ссылки на JSON endpoints. Основная пользовательская работа остаётся в портале.</p>
+        <div class="brand"><span>The333<span class="brand-mark"> BGP</span></span><small>Backend</small></div>
+        <h1>Диагностика сервиса</h1>
+        <div id="statusLine" class="status" role="status"></div>
+        <div id="copyStatus" class="status" role="status"></div>
       </div>
       <nav class="links">
         <a class="button" id="portalLink" href="/">Открыть портал</a>
@@ -6553,56 +6537,55 @@ def backend_index_html() -> str:
     </section>
 
     <section class="grid summary">
-      <div class="card metric"><span>Backend</span><strong id="readyState">...</strong><small id="readyNote">readiness check</small></div>
+      <div class="card metric"><span>Backend</span><strong id="readyState">...</strong><small id="readyNote">Проверка готовности</small></div>
       <div class="card metric"><span>GoBGP</span><strong id="gobgpState">...</strong><small>gRPC API</small></div>
-      <div class="card metric"><span>Опубликовано</span><strong id="advertisedCount">...</strong><small>advertised prefixes</small></div>
-      <div class="card metric"><span>RIB</span><strong id="ribCount">...</strong><small>global rib count</small></div>
+      <div class="card metric"><span>Опубликовано</span><strong id="advertisedCount">...</strong><small>Префиксы сервиса</small></div>
+      <div class="card metric"><span>RIB</span><strong id="ribCount">...</strong><small>Маршруты в GoBGP</small></div>
     </section>
 
     <section class="ops-strip" aria-label="Системная информация backend">
       <div class="ops-cell"><span>ASN</span><strong id="stripAsn">...</strong></div>
       <div class="ops-cell"><span>Community</span><strong id="stripCommunity">...</strong></div>
-      <div class="ops-cell"><span>Автообновление маршрутов</span><strong id="stripAutoUpdate">...</strong></div>
+      <div class="ops-cell"><span>Сбор маршрутов</span><strong id="stripAutoUpdate">...</strong></div>
       <div class="ops-cell"><span>Модули</span><strong id="stripServices">...</strong></div>
       <div class="ops-cell"><span>CPU / RAM</span><strong id="stripCpuRam">...</strong></div>
-      <div class="ops-cell"><span>Disk</span><strong id="stripDisk">...</strong></div>
+      <div class="ops-cell"><span>Диск</span><strong id="stripDisk">...</strong></div>
     </section>
 
     <section class="card compact diagnostics-card">
-      <div class="card-title"><h2>Диагностические ручки</h2><span class="pill">8 read-only</span></div>
+      <div class="card-title"><h2>Диагностика API</h2><span class="pill">Только чтение</span></div>
       <div class="endpoint-grid">
-        <a class="endpoint-link" href="/status/full" target="_blank"><strong>/status/full</strong><span>полный статус update pipeline</span></a>
-        <a class="endpoint-link" href="/api/diagnostics" target="_blank"><strong>/api/diagnostics</strong><span>файлы, env, GoBGP output</span></a>
-        <a class="endpoint-link" href="/api/server-resources" target="_blank"><strong>/api/server-resources</strong><span>CPU, RAM, Disk</span></a>
-        <a class="endpoint-link" href="/api/update-history" target="_blank"><strong>/api/update-history</strong><span>история обновлений</span></a>
-        <a class="endpoint-link" href="/gobgp/neighbor" target="_blank"><strong>/gobgp/neighbor</strong><span>BGP peer raw output</span></a>
-        <a class="endpoint-link" href="/gobgp/rib" target="_blank"><strong>/gobgp/rib</strong><span>GoBGP global RIB</span></a>
-        <a class="endpoint-link" href="/api/services/source-refresh" target="_blank"><strong>/api/services/source-refresh</strong><span>статус geosite/geoip</span></a>
-        <a class="endpoint-link" href="/api/runtime-settings" target="_blank"><strong>/api/runtime-settings</strong><span>расписания маршрутов и бэкапов</span></a>
+        <a class="endpoint-link" href="/status/full" target="_blank"><strong>/status/full</strong><span>Состояние сбора маршрутов</span></a>
+        <a class="endpoint-link" href="/api/diagnostics" target="_blank"><strong>/api/diagnostics</strong><span>Файлы, параметры и GoBGP</span></a>
+        <a class="endpoint-link" href="/api/server-resources" target="_blank"><strong>/api/server-resources</strong><span>Процессор, память и диск</span></a>
+        <a class="endpoint-link" href="/api/update-history" target="_blank"><strong>/api/update-history</strong><span>История обновлений</span></a>
+        <a class="endpoint-link" href="/gobgp/neighbor" target="_blank"><strong>/gobgp/neighbor</strong><span>Состояние пиров</span></a>
+        <a class="endpoint-link" href="/gobgp/rib" target="_blank"><strong>/gobgp/rib</strong><span>Таблица маршрутов GoBGP</span></a>
+        <a class="endpoint-link" href="/api/services/source-refresh" target="_blank"><strong>/api/services/source-refresh</strong><span>Обновление GeoSite и GeoIP</span></a>
+        <a class="endpoint-link" href="/api/runtime-settings" target="_blank"><strong>/api/runtime-settings</strong><span>Расписание сбора и копирования</span></a>
       </div>
     </section>
 
     <section class="grid main-grid">
       <div class="grid">
         <div class="card compact">
-          <div class="card-title"><h2>Безопасные действия</h2><span class="pill">no apply</span></div>
+          <div class="card-title"><h2>Проверки</h2><span class="pill">Без изменений</span></div>
           <div class="safe-actions">
             <button class="button" type="button" onclick="loadBackend()">Обновить</button>
-            <a class="button" href="/preflight/group/main-blocked-routes" target="_blank">Preflight main</a>
-            <a class="button" href="/status/full" target="_blank">Status full</a>
+            <a class="button" href="/preflight/group/main-blocked-routes" target="_blank">Проверить группу main</a>
+            <a class="button" href="/status/full" target="_blank">Полный статус</a>
           </div>
-          <div class="status">Здесь только read-only проверки. Применение маршрутов выполняется в основном портале.</div>
         </div>
 
         <div class="card">
-          <div class="card-title"><h2>Runtime</h2><span id="runtimePill" class="pill">загрузка</span></div>
+          <div class="card-title"><h2>Состояние системы</h2><span id="runtimePill" class="pill">загрузка</span></div>
           <div class="kv-grid">
             <div class="kv"><span>ASN сервиса</span><strong id="localAs">...</strong></div>
             <div class="kv"><span>Community</span><strong id="community">...</strong></div>
             <div class="kv"><span>Источников</span><strong id="sourcesCount">...</strong></div>
             <div class="kv"><span>Модулей</span><strong id="servicesCount">...</strong></div>
             <div class="kv"><span>CPU / RAM</span><strong id="cpuRam">...</strong></div>
-            <div class="kv"><span>Disk</span><strong id="diskUsage">...</strong></div>
+            <div class="kv"><span>Диск</span><strong id="diskUsage">...</strong></div>
             <div class="kv"><span>Uptime Portal</span><strong id="portalUptime">...</strong></div>
             <div class="kv"><span>Uptime Backend</span><strong id="backendUptime">...</strong></div>
             <div class="kv"><span>Uptime GoBGP</span><strong id="gobgpUptime">...</strong></div>
@@ -6615,26 +6598,24 @@ def backend_index_html() -> str:
         </div>
 
         <div class="card">
-          <div class="card-title"><h2>Файлы данных</h2><span class="pill">read-only</span></div>
+          <div class="card-title"><h2>Файлы данных</h2><span class="pill">Только чтение</span></div>
           <div id="filesList" class="list"></div>
         </div>
       </div>
 
       <div class="raw-grid">
         <div class="card raw-card">
-          <div class="card-title"><h2>Сырой ready</h2><button class="button" type="button" onclick="copyBlock('rawReady')">Копировать</button></div>
+          <div class="card-title"><h2>Готовность · /ready</h2><button class="button" type="button" onclick="copyBlock('rawReady')">Копировать</button></div>
           <pre id="rawReady">Загрузка...</pre>
         </div>
 
         <div class="card raw-card">
-          <div class="card-title"><h2>Сырой diagnostics</h2><button class="button" type="button" onclick="copyBlock('rawDiagnostics')">Копировать</button></div>
+          <div class="card-title"><h2>Диагностика · /api/diagnostics</h2><button class="button" type="button" onclick="copyBlock('rawDiagnostics')">Копировать</button></div>
           <pre id="rawDiagnostics">Загрузка...</pre>
         </div>
-        <div id="statusLine" class="status"></div>
       </div>
     </section>
 
-    <div class="footer">Прямой backend URL нужен для технической диагностики. Для настройки источников, модулей, маршрутов и community используй основной портал.</div>
   </main>
 
   <script>
@@ -6684,24 +6665,52 @@ def backend_index_html() -> str:
       const textValue = document.getElementById(id)?.textContent || "";
       try {
         await navigator.clipboard.writeText(textValue);
-        document.getElementById("statusLine").textContent = `Скопировано: ${id}`;
+        document.getElementById("copyStatus").textContent = `Скопировано: ${id}`;
       } catch {
-        document.getElementById("statusLine").textContent = `Не удалось скопировать: ${id}`;
+        document.getElementById("copyStatus").textContent = `Не удалось скопировать: ${id}`;
       }
     }
     async function getJson(path) {
-      const response = await fetch(path, { credentials: "same-origin" });
-      const textValue = await response.text();
       try {
-        const payload = JSON.parse(textValue);
-        return { ok: response.ok, status: response.status, payload };
+        const response = await fetch(path, { credentials: "same-origin", signal: AbortSignal.timeout(20000) });
+        const payload = await response.json();
+        if (payload && typeof payload === "object") return { ok: response.ok, status: response.status, payload };
       } catch {
-        return { ok: response.ok, status: response.status, payload: { raw: textValue } };
+        // Keep the remaining panels usable when an endpoint is unreachable.
       }
+      return { ok: false, status: 0, payload: {} };
     }
+    function renderJobs(response) {
+      const jobs = response.payload.jobs;
+      if (!response.ok || !Array.isArray(jobs)) {
+        set("jobsPill", "Нет связи", "pill warn");
+        renderRows("jobsList", [makeRow("Список задач недоступен", "Не удалось получить ответ /api/jobs", "Нет данных", "warn")]);
+        return;
+      }
+      const labels = {
+        queued: "В очереди", running: "В работе", cancel_requested: "Отмена",
+        succeeded: "Готово", failed: "Ошибка", cancelled: "Отменено"
+      };
+      const active = job => ["queued", "running", "cancel_requested"].includes(job.status);
+      const current = jobs.filter(active);
+      const recent = jobs.filter(job => !active(job)).slice(0, 12);
+      set("jobsPill", current.length ? "В работе: " + current.length : "Нет активных", current.length ? "pill warn" : "pill");
+      const rows = [...current, ...recent].map(job => {
+        const tone = job.status === "failed" ? "bad" : active(job) ? "warn" : job.status === "succeeded" ? "ok" : "";
+        const progress = active(job) && Number.isFinite(job.progress_percent) ? " · " + Math.round(job.progress_percent) + "%" : "";
+        const date = new Date(job.finished_at || job.started_at || job.created_at);
+        const when = Number.isFinite(date.getTime()) ? date.toLocaleString("ru-RU") : "";
+        return makeRow(job.title || job.kind || job.id, [when, job.stage].filter(Boolean).join(" · "), (labels[job.status] || "Неизвестно") + progress, tone);
+      });
+      renderRows("jobsList", rows.length ? rows : [makeRow("История пока пуста", "Фоновых запусков ещё не было", "0")]);
+    }
+    let loading = false;
     async function loadBackend() {
+      if (loading) return;
+      loading = true;
       const status = document.getElementById("statusLine");
-      status.textContent = "Обновляю данные backend...";
+      status.className = "status";
+      status.textContent = "Обновляю данные...";
       try {
         const [ready, diagnostics, resources, services, jobs] = await Promise.all([
           getJson("/ready"),
@@ -6716,20 +6725,21 @@ def backend_index_html() -> str:
         const env = diagnosticsPayload.safe_env || {};
         const resourcesPayload = resources.payload || {};
         const servicesPayload = services.payload || {};
-        const jobsPayload = jobs.payload || {};
+        const readyKnown = typeof readyPayload.ready === "boolean";
+        const modules = services.ok && Array.isArray(servicesPayload.catalog) ? `${servicesPayload.cache?.enabled_count ?? "?"}/${servicesPayload.catalog.length}` : "Нет данных";
         const runtimeContainers = resourcesPayload.runtime?.containers || [];
         const runtimeByKey = Object.fromEntries(runtimeContainers.map((item) => [item.key, item]));
 
-        set("readyState", readyPayload.ready ? "работает" : "ошибка", `metric-value ${cls(readyPayload.ready)}`);
-        set("readyNote", readyPayload.errors?.length ? readyPayload.errors.join("; ") : "ready=true");
-        set("gobgpState", readyPayload.gobgp_ready ? "онлайн" : "офлайн", `metric-value ${cls(readyPayload.gobgp_ready)}`);
+        set("readyState", readyKnown ? (readyPayload.ready ? "Работает" : "Не готов") : "Нет данных", readyKnown ? cls(readyPayload.ready) : "warn");
+        set("readyNote", readyPayload.errors?.length ? readyPayload.errors.join("; ") : readyKnown ? "Проверка готовности" : "Ответ /ready недоступен");
+        set("gobgpState", typeof readyPayload.gobgp_ready === "boolean" ? (readyPayload.gobgp_ready ? "Онлайн" : "Офлайн") : "Нет данных", typeof readyPayload.gobgp_ready === "boolean" ? cls(readyPayload.gobgp_ready) : "warn");
         set("advertisedCount", fmt(readyPayload.advertised_count), "metric-value blue");
-        set("ribCount", fmt(readyPayload.rib_count), `metric-value ${readyPayload.rib_count === readyPayload.advertised_count ? "ok" : "warn"}`);
+        set("ribCount", fmt(readyPayload.rib_count), `metric-value ${Number.isFinite(readyPayload.rib_count) && readyPayload.rib_count === readyPayload.advertised_count ? "ok" : "warn"}`);
         set("runtimePill", readyPayload.ready ? "штатно" : "требует внимания", `pill ${readyPayload.ready ? "ok" : "bad"}`);
         set("localAs", env.LOCAL_AS);
         set("community", env.BGP_COMMUNITY);
         set("sourcesCount", diagnosticsPayload.sources_count);
-        set("servicesCount", `${servicesPayload.cache?.enabled_count ?? 0}/${servicesPayload.catalog?.length ?? "—"}`);
+        set("servicesCount", modules);
         set("cpuRam", `${percent(resourcesPayload.cpu?.used_percent)} / ${percent(resourcesPayload.ram?.used_percent)}`);
         set("diskUsage", percent(resourcesPayload.disk?.used_percent));
         set("portalUptime", duration(runtimeByKey.portal?.uptime_seconds));
@@ -6737,8 +6747,8 @@ def backend_index_html() -> str:
         set("gobgpUptime", duration(runtimeByKey.gobgp?.uptime_seconds));
         set("stripAsn", env.LOCAL_AS);
         set("stripCommunity", env.BGP_COMMUNITY);
-        set("stripAutoUpdate", env.AUTO_UPDATE ? duration(env.UPDATE_INTERVAL_SECONDS) : "выключено");
-        set("stripServices", `${servicesPayload.cache?.enabled_count ?? 0}/${servicesPayload.catalog?.length ?? "—"}`);
+        set("stripAutoUpdate", env.AUTO_UPDATE == null ? "Нет данных" : env.AUTO_UPDATE ? duration(env.UPDATE_INTERVAL_SECONDS) : "Выключен");
+        set("stripServices", modules);
         set("stripCpuRam", `${percent(resourcesPayload.cpu?.used_percent)} / ${percent(resourcesPayload.ram?.used_percent)}`);
         set("stripDisk", percent(resourcesPayload.disk?.used_percent));
 
@@ -6763,19 +6773,22 @@ def backend_index_html() -> str:
             : [makeRow("Файлы не получены", "endpoint /api/diagnostics не вернул список файлов", "нет данных", "warn")]
         );
 
-        const jobItems = jobsPayload.jobs || [];
-        document.getElementById("jobsPill").textContent = `${jobItems.length} записей`;
-        renderRows(
-          "jobsList",
-          jobItems.length
-            ? jobItems.slice(0, 12).map((job) => makeRow(job.title || job.kind || job.id, `${job.status || "unknown"} · ${job.stage || "—"}`, `${Math.round(Number(job.progress_percent || 0))}%`, job.status === "failed" ? "bad" : job.status === "running" || job.status === "queued" ? "warn" : "ok"))
-            : [makeRow("Нет задач", "Фоновые операции сейчас не выполняются", "ok", "ok")]
-        );
-
-        status.textContent = `Обновлено: ${text(readyPayload.time)}`;
-      } catch (error) {
-        status.textContent = `Ошибка обновления backend dashboard: ${error}`;
+        renderJobs(jobs);
+        const responses = [ready, diagnostics, resources, services, jobs];
+        if (responses.some(item => item.status === 401 || item.status === 403)) {
+          status.textContent = "Нужна авторизация. Обновите страницу и войдите снова.";
+          status.className = "status bad";
+        } else if (!readyKnown || [diagnostics, resources, services, jobs].some(item => !item.ok)) {
+          status.textContent = "Доступны не все данные. Повторная проверка через 30 секунд.";
+          status.className = "status warn";
+        } else {
+          status.textContent = "Обновлено в " + new Date().toLocaleTimeString("ru-RU");
+        }
+      } catch {
+        status.textContent = "Не удалось отобразить данные. Повторная проверка через 30 секунд.";
         status.className = "status bad";
+      } finally {
+        loading = false;
       }
     }
     loadBackend();
