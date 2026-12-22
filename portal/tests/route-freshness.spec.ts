@@ -188,6 +188,40 @@ test("structured readiness 503 preserves independent status and route failure", 
   await expect(page.locator(".compact-summary-grid")).toContainText("42");
 });
 
+test("dashboard status hints fit their labels and wrap as whole items", async ({ page, context }, testInfo) => {
+  await degradedFixture(context, { readinessStatus: 503, diagnosticsStatus: 200 });
+  await page.goto("/");
+  const facts = page.getByLabel("Ключевые показатели дашборда");
+  const attention = facts.getByRole("button", { name: /^Подробности: Внимание: [1-9]/ });
+  await expect(attention).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [1658, 540, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    await facts.screenshot({ path: testInfo.outputPath(`dashboard-facts-${width}.png`) });
+    const problems = await facts.evaluate((row) => {
+      const bounds = row.getBoundingClientRect();
+      const items = Array.from(row.querySelectorAll(".ops-hero-fact"));
+      return items.filter((item, index) => {
+        const label = item.getBoundingClientRect();
+        const hit = (item.closest('[role="button"]') ?? item).getBoundingClientRect();
+        const text = document.createRange();
+        text.selectNodeContents(item.firstChild!);
+        return text.getClientRects().length > 1 || hit.left < bounds.left || hit.right > bounds.right ||
+          label.left < hit.left || label.right > hit.right || label.top < hit.top || label.bottom > hit.bottom ||
+          items.slice(0, index).some((other) => {
+            const prev = other.getBoundingClientRect();
+            return prev.right > label.left && prev.bottom > label.top && prev.top < label.bottom;
+          });
+      }).map((item) => item.textContent);
+    });
+    expect(problems, `Clipped or overlapping statuses at ${width}px`).toEqual([]);
+  }
+  await attention.press("Enter");
+  await expect(page.getByRole("tooltip")).toContainText("Требует внимания");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("tooltip")).toBeHidden();
+});
+
 test("one failed endpoint cannot hide successful data or turn unknown RIB green", async ({ page, context }) => {
   const state = { readinessStatus: 503, diagnosticsStatus: 500, invalidReady: false, historyStatus: 200 };
   await degradedFixture(context, state);

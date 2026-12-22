@@ -113,6 +113,17 @@ body .blue { color: var(--blue); }
 /* Publication overview and independent health signals. */
 .ops-dashboard { display: grid; gap: 16px; }
 .ops-hero-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 22px; }
+/* The full status opens the hint, not just the usual 14px info mark. */
+.ops-hero-facts .info-tip.ops-hero-fact-tip {
+  width: auto !important;
+  height: auto !important;
+  max-width: 100%;
+  border: 0 !important;
+  border-radius: 3px !important;
+  opacity: 1 !important;
+}
+.ops-hero-fact-tip:focus-visible { outline: 2px solid currentColor !important; outline-offset: 3px; }
+.ops-hero-fact-tip:is(:hover, :focus-visible, .pinned) .ops-hero-fact-info { background: var(--panel-2); }
 .ops-hero-fact {
   display: inline-flex; gap: 7px; align-items: center;
   font-size: 13px; font-weight: 500;
