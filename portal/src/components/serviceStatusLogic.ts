@@ -37,6 +37,7 @@ export type ServiceProvider = {
     resolve_errors?: string[];
     cache_hit?: boolean;
     stale_ips?: string[];
+    current_ips?: string[];
     checked_at?: string;
     last_success_at?: string | null;
     cache_oldest_at?: string | null;
@@ -141,9 +142,13 @@ export function providerDataStatus(provider?: ServiceProvider): DataStatus {
   if (provider.include_sources?.some((source) => source.error)) reasons.push("Не все вложенные списки удалось получить.");
 
   const provenances = [provider.source?.provenance, ...(provider.include_sources ?? []).map((source) => source.provenance)];
-  const cached = provenances.some((source) => source?.stale === true || source?.cache_hit === true) ||
-    provider.domain_stats?.some((domain) => domain.cache_hit === true || Boolean(domain.stale_ips?.length));
-  if (cached) reasons.push("Используются ранее полученные данные из кэша; время нового расчёта не обновляет их возраст.");
+  const cachedSource = provenances.some((source) => source?.stale === true || source?.cache_hit === true);
+  const retained = provider.domain_stats?.filter(domain => domain.cache_hit || domain.stale_ips?.length) ?? [];
+  const rotating = retained.filter(domain => domain.resolve_status === "resolved");
+  const cached = cachedSource || retained.length > 0;
+  if (cachedSource) reasons.push("Свежий список не получен. Используется проверенная копия из кэша.");
+  if (rotating.length) reasons.push("DNS ответил. Прежние IP временно сохранены при смене адресов.");
+  if (retained.length > rotating.length) reasons.push("Для части доменов нет свежих IPv4. Используются ранее полученные адреса.");
   const dnsIssues = provider.domain_stats?.some(domainHasIssue);
   if (dnsIssues) reasons.push("Есть предупреждения DNS; часть адресов могла не попасть в результат.");
   const warnings = countProviderWarnings(provider);
@@ -156,7 +161,7 @@ export function providerDataStatus(provider?: ServiceProvider): DataStatus {
     const kind = limited ||
       provider.include_truncated === true || provider.include_sources?.some((source) => source.error) ||
       (dnsIssues && !cached) ? "partial" : cached ? "cached" : "warning";
-    return { kind, label: kind === "partial" ? "частично" : kind === "cached" ? "кэш" : "предупреждения", tone: "warn", text: reasons.join(" ") };
+    return { kind, label: kind === "partial" ? "частично" : kind === "cached" ? (!cachedSource && rotating.length === retained.length ? "ротация DNS" : "кэш") : "предупреждения", tone: "warn", text: reasons.join(" ") };
   }
   if (providerDataTime(provider).incomplete) return { kind: "unknown", label: "время неизвестно", tone: "neutral", text: "Результат расчёта есть, но время получения части исходных данных не передано или некорректно." };
   if (provider.accepted === 0) return { kind: "empty", label: "нет маршрутов", tone: "warn", text: "Проверка завершена, но допустимых IPv4-маршрутов не получено." };

@@ -151,17 +151,23 @@ test("source preview distinguishes blocked, cached and fresh lists", async ({ pa
   await context.route("**/backend/api/sources/preview/feed", (route) => route.fulfill({ json: {
     ok: state !== "failed", source: { name: "feed", enabled: false },
     stat: { stale: state === "cached" },
+    summary: { final_count: 936 }, coverage: { exact: 641, covered: 295, partial: 0, outside: 0 },
     safety: { ok: state !== "failed", warnings: state === "fresh" ? [] : [state === "cached" ? "Возраст: 12 мин." : "Сбой DNS"] },
   } }));
   await page.goto("/");
   await page.getByRole("button", { name: "Источники маршрутов", exact: true }).click();
   const modal = page.getByRole("dialog", { name: "Предпросмотр feed" });
-  for (const [mode, label] of [["failed", "сбор не завершён"], ["cached", "из кэша"], ["fresh", "можно добавить"]]) {
+  for (const [mode, label] of [["failed", "сбор не завершён"], ["cached", "из кэша"], ["fresh", "источник выключен"]]) {
     state = mode;
     await page.locator(".source-preview-button").click();
     await expect(modal.locator(".pill")).toHaveText(label);
     await expect(modal.getByRole("button", { name: "Включить и применить" })).toBeEnabled({ enabled: mode !== "failed" });
     if (mode !== "fresh") await expect(modal).toContainText(mode === "failed" ? "Сбой DNS" : "Возраст: 12 мин.");
+    if (mode === "fresh") {
+      await expect(modal).toContainText("уже покрыты");
+      await expect(modal).toContainText("295");
+      await expect(modal).not.toContainText("+295");
+    }
     await modal.locator(".timezone-actions .ghost-button").click();
   }
 });

@@ -119,7 +119,7 @@ test("preview is an estimate; dismissing apply does not publish and a module cha
   const { services, mutations } = await installFixture(context);
   const diff = { add_count: 2, delete_count: 1, add_first_50: ["192.0.2.1/32", "192.0.2.2/32"], delete_first_50: ["198.51.100.0/24"] };
   await context.route("**/backend/api/services/apply-preview", route => route.fulfill({ json: {
-    ok: true, current_advertised: { count: 25 }, final: { count: 26 }, diff_vs_current_advertised: diff,
+    ok: true, preview_id: "a".repeat(32), expires_in_seconds: 300, current_advertised: { count: 25 }, final: { count: 26 }, diff_vs_current_advertised: diff,
   } }));
   await context.route("**/backend/api/services/set-enabled", route => {
     const { id, enabled } = route.request().postDataJSON();
@@ -184,7 +184,7 @@ test("disabled publication and incomplete previews cannot be applied; catalog se
   const { mutations } = await installFixture(context);
   let complete = false;
   await context.route("**/backend/api/services/apply-preview", route => route.fulfill({ json: complete ? {
-    ok: true, service_routes_enabled: false, current_advertised: { count: 1 }, final: { count: 1 },
+    ok: true, preview_id: "a".repeat(32), expires_in_seconds: 300, service_routes_enabled: false, current_advertised: { count: 1 }, final: { count: 1 },
     diff_vs_current_advertised: { add_count: 0, delete_count: 0 },
   } : { ok: true } }));
   await page.goto("/");
@@ -242,7 +242,7 @@ test("scheduled collection is separate from the queue and invalidates a previous
     automatic_backup: { enabled: false, interval_days: 1, retention: 20, mode: "on_change" },
   } }));
   await context.route("**/backend/api/services/apply-preview", route => route.fulfill({ json: {
-    ok: true, current_advertised: { count: 10 }, final: { count: 12 },
+    ok: true, preview_id: "a".repeat(32), expires_in_seconds: 300, current_advertised: { count: 10 }, final: { count: 12 },
     diff_vs_current_advertised: { add_count: 2, delete_count: 0 },
   } }));
   await page.clock.install();
@@ -262,6 +262,29 @@ test("scheduled collection is separate from the queue and invalidates a previous
   await expect(apply).toBeEnabled();
   await expect(panel.locator(".task-preview")).toHaveCount(0);
   expect(mutations).toEqual([]);
+});
+
+test("confirmed calculation sends only its id, not a second collection", async ({ page, context }) => {
+  await installFixture(context);
+  const sent: unknown[] = [];
+  await context.route("**/backend/api/services/apply-preview", route => route.fulfill({ json: {
+    ok: true, preview_id: "b".repeat(32), expires_in_seconds: 300,
+    current_advertised: { count: 10 }, final: { count: 16 },
+    dns: { fresh: 22, retained: 4, fallback_domains: 0, grace_seconds: 86400 },
+    diff_vs_current_advertised: { add_count: 6, delete_count: 0 }
+  } }));
+  await context.route("**/backend/api/update/job", route => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 409, json: {detail: "Повторите предпросмотр"} });
+  });
+  await page.goto("/");
+  await page.locator(".nav-item").filter({ hasText: "Модули сервисов" }).click();
+  const panel = page.locator(".service-jobs-panel");
+  await panel.getByRole("button", { name: /^Предпросмотр маршрутов модулей/ }).click();
+  await expect(panel).toContainText("временно сохранено: 4");
+  page.once("dialog", dialog => dialog.accept());
+  await panel.getByRole("button", { name: /^Применить маршруты модулей/ }).click();
+  await expect.poll(() => sent).toEqual([{preview_id: "b".repeat(32)}]);
 });
 
 test("route preview shows activity without inventing progress and stops on failure", async ({ page, context }, testInfo) => {

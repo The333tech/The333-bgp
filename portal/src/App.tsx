@@ -227,6 +227,7 @@ type ServiceCandidateRisk = {
 
 type ServiceCandidate = {
   id: string;
+  first_seen?: string | null;
   title?: string;
   description?: string;
   category?: string;
@@ -249,6 +250,10 @@ type ServiceCandidate = {
 
 type ServiceCandidatesResponse = {
   ok: boolean;
+  has_baseline?: boolean;
+  last_attempt?: string | null;
+  next_check?: string | null;
+  new_count?: number;
   auto?: boolean;
   auto_interval_seconds?: number;
   last_refresh?: string | null;
@@ -445,13 +450,7 @@ type SourcePreviewResponse = {
     first_20?: string[];
     last_20?: string[];
   };
-  diff_vs_current_advertised?: {
-    add_count?: number;
-    delete_count?: number;
-    unchanged_count?: number;
-    add_first_50?: string[];
-    delete_first_50?: string[];
-  };
+  coverage?: { exact: number; covered: number; outside: number; partial: number } | null;
   safety?: {
     ok?: boolean;
     warnings?: string[];
@@ -488,6 +487,9 @@ type ServiceResolveResponse = {
 
 type ServiceApplyPreviewResponse = {
   ok: boolean;
+  preview_id: string;
+  expires_in_seconds: number;
+  dns?: { fresh: number; retained: number; fallback_domains: number; grace_seconds: number };
   time?: string;
   service_routes_enabled?: boolean;
   base?: { count?: number };
@@ -501,6 +503,7 @@ type ServiceApplyPreviewResponse = {
   diff_vs_current_advertised: {
     add_count: number;
     delete_count: number;
+    attribute_count?: number;
     add_first_50?: string[];
     delete_first_50?: string[];
   };
@@ -971,8 +974,8 @@ const MANUAL_UPDATE_HELP = `Ручное обновление:
 4. Добавляет/удаляет маршруты в GoBGP;
 5. Обновляет последний удачный набор и историю обновлений.`;
 
-const SERVICE_PREVIEW_HELP = "Сравнение опубликованных маршрутов с расчётом по базе и включённым модулям. Публикация не меняется.";
-const SERVICE_APPLY_HELP = "Повторный сбор базы и включённых модулей с проверками перед публикацией в GoBGP. Итог может отличаться от предпросмотра.";
+const SERVICE_PREVIEW_HELP = "Сравнение текущей публикации и полного расчёта с учётом модулей, Community и исключений. Маршруты не меняются.";
+const SERVICE_APPLY_HELP = "С предпросмотром применяется подтверждённый набор. Без него запускается новый сбор. Перед публикацией сервер проверяет ограничения.";
 
 const SERVICE_TOGGLE_HELP = `Включить/выключить модуль сервиса:
 1. Меняет только service_state.json;
@@ -2958,11 +2961,11 @@ function SourcesPage({
       setSourcePreviewOpen(true);
 
       const finalCount = payload.summary?.final_count ?? "—";
-      const addCount = payload.diff_vs_current_advertised?.add_count ?? "—";
+      const coverage = payload.coverage;
 
       setActionStatus(
         payload.ok
-          ? `Предпросмотр источника готов: итог ${finalCount}, добавит ${addCount}.`
+          ? `Источник: ${finalCount} сетей. ${coverage ? `Полностью покрыто: ${coverage.exact + coverage.covered}.` : "Охват неизвестен."}`
           : payload.stat?.error ?? "Не удалось проверить источник. Маршруты не изменены."
       );
     } catch (error) {
@@ -3119,8 +3122,8 @@ function SourcesPage({
                     helpLabel={`Предпросмотр источника ${source.name}`}
                     helpText={`Предпросмотр источника маршрутов:
 1. Считает только этот источник;
-2. Показывает, сколько маршрутов добавится к текущему набору;
-3. Не моделирует удаление остальных источников;
+2. Показывает точные совпадения, полное и частичное покрытие;
+3. Для итоговых изменений учитываются также остальные источники, модули, Community и исключения;
 4. НЕ меняет GoBGP RIB и НЕ применяет маршруты.`}
                   >
                     Предпросмотр
@@ -3171,9 +3174,12 @@ function SourcesPage({
 
             <div className="source-preview-modal-status">
               <span className={`pill ${previewFailed ? "bad" : previewWarning ? "warn" : "ok"}`}>
-                {previewFailed ? "сбор не завершён" : sourcePreview.stat?.stale ? "из кэша" : previewWarning ? "требует проверки" : "можно добавить"}
+                {previewFailed ? "сбор не завершён" : sourcePreview.stat?.stale ? "из кэша" : previewWarning ? "требует проверки" : sourcePreview.source?.enabled ? "источник включён" : "источник выключен"}
               </span>
-              <span>{previewFailed ? "Данные неполные. Маршруты не изменены." : "Показано, что источник добавит к текущему опубликованному списку."}</span>
+              <span>{previewFailed ? "Данные неполные. Маршруты не изменены." : !sourcePreview.coverage ? "Охват не рассчитан." :
+                sourcePreview.coverage.partial + sourcePreview.coverage.outside === 0 && (sourcePreview.summary?.final_count ?? 0) > 0
+                  ? "Все сети источника уже покрыты опубликованными маршрутами."
+                  : "Сравнение с опубликованными сетями. Итог зависит от агрегации, исключений и других источников."}</span>
             </div>
 
             <div className="preflight-mini-grid source-preview-modal-grid">
@@ -3185,22 +3191,10 @@ function SourcesPage({
                 <span>После агрегации</span>
                 <strong>{sourcePreview.summary?.final_count ?? "—"}</strong>
               </div>
-              <div>
-                <span>Добавит</span>
-                <strong>+{sourcePreview.diff_vs_current_advertised?.add_count ?? "—"}</strong>
-              </div>
-              <div>
-                <span>Уже опубликовано</span>
-                <strong>{sourcePreview.diff_vs_current_advertised?.unchanged_count ?? "—"}</strong>
-              </div>
-              <div>
-                <span>Режим</span>
-                <strong>добавление</strong>
-              </div>
-              <div>
-                <span>Лимит</span>
-                <strong>{sourcePreview.safety?.max_prefixes ?? "—"}</strong>
-              </div>
+              <div><span>Точное совпадение</span><strong>{sourcePreview.coverage?.exact ?? "—"}</strong></div>
+              <div><span>Покрыто другими сетями</span><strong>{sourcePreview.coverage?.covered ?? "—"}</strong></div>
+              <div><span>Частично покрыто</span><strong>{sourcePreview.coverage?.partial ?? "—"}</strong></div>
+              <div><span>Без покрытия</span><strong>{sourcePreview.coverage?.outside ?? "—"}</strong></div>
             </div>
 
             {sourcePreview.safety?.warnings && sourcePreview.safety.warnings.length > 0 && (
@@ -5150,19 +5144,29 @@ function ModulePreview({ preview }: { preview: ServiceApplyPreviewResponse }) {
         <IconChevronRight size={20} aria-hidden="true" />
         <div><span>По расчёту</span><strong>{formatCount(preview.final.count)}</strong></div>
         <div className="task-delta">
-          {added === 0 && removed === 0 ? <span>Без изменений</span> : <>
+          {added === 0 && removed === 0 && !diff.attribute_count ? <span>Без изменений</span> : <>
             <span>Добавится <b>+{formatCount(added)}</b></span>
             <span>Уйдёт <b>−{formatCount(removed)}</b></span>
+            {!!diff.attribute_count && <span>Смена Community <b>{formatCount(diff.attribute_count)}</b></span>}
           </>}
         </div>
       </div>
-      {preview.service_routes_enabled === false && <span className="task-warning">Расчёт включает модули, но их публикация отключена на сервере.</span>}
+      {preview.service_routes_enabled === false
+        ? <span className="task-warning">На сервере публикация отключена для модулей. В расчёте только база и профили.</span>
+        : <div className="task-line"><span>Расчёт действует {formatHistoryDuration(preview.expires_in_seconds)}. При подтверждении повторного сбора не будет.</span></div>}
+      {preview.dns && <div className="task-line">
+        <span>DNS: {formatCount(preview.dns.fresh)} свежих IP · временно сохранено: {formatCount(preview.dns.retained)}</span>
+        {!!preview.dns.fallback_domains && <span className="task-warning">Без свежего ответа: {preview.dns.fallback_domains} дом.</span>}
+      </div>}
       {large && <span className="task-warning">Много изменений. Проверьте выбранные модули и префиксы перед применением.</span>}
       <details className="task-disclosure">
         <summary><IconChevronRight size={15}/>Состав расчёта{added + removed > 0 ? " и изменения маршрутов" : ""}</summary>
         <div className="task-figures">
           <span>База: {formatCount(preview.base?.count)}</span><span>Модули: {formatCount(preview.services?.route_count)}</span>
           <span>Уже в базе: {formatCount(preview.services?.covered_by_base_count)}</span><span>Вне базы: {formatCount(preview.services?.not_covered_by_base_count)}</span>
+          {preview.dns && preview.dns.retained > 0 && <span className="task-prefixes">
+            При смене ответа DNS прежние IP сохраняются до {formatHistoryDuration(preview.dns.grace_seconds)}. Это число адресов до агрегации, не дополнительных маршрутов.
+          </span>}
           {changes.filter(change => change.count > 0).map(({ title, count, items }) => (
             <div className="task-prefixes" key={title}>
               <strong>{title}: {formatCount(count)}{items?.length && items.length < count ? ` · показано ${items.length}` : ""}</strong>
@@ -5277,6 +5281,24 @@ function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
     void Promise.allSettled([loadServices(), loadCandidates()]);
   }, [loadCandidates, loadServices]);
 
+  useEffect(() => {
+    if (!candidates?.auto || !candidates.next_check) return;
+    const due = Date.parse(candidates.next_check);
+    if (!Number.isFinite(due)) return;
+    const timer = window.setTimeout(() => { void loadCandidates().catch(() => {}); },
+      Math.min(2147483647, Math.max(60_000, due - Date.now() + 65_000)));
+    return () => window.clearTimeout(timer);
+  }, [candidates, loadCandidates]);
+
+  useEffect(() => {
+    if (!applyPreview) return;
+    const timer = window.setTimeout(() => {
+      setApplyPreview(null);
+      setApplyPreviewError("Срок расчёта истёк. Повторите предпросмотр перед применением.");
+    }, applyPreview.expires_in_seconds * 1000);
+    return () => window.clearTimeout(timer);
+  }, [applyPreview]);
+
   const previewGeneration = useRef(0);
   const invalidatePreview = useCallback(() => {
     previewGeneration.current++;
@@ -5385,9 +5407,10 @@ function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
       if (candidateSort === "za") return (b.title ?? b.id).localeCompare(a.title ?? a.id, "ru");
       if (candidateSort === "score") return Number(b.score ?? 0) - Number(a.score ?? 0) || compareServiceCandidate(a, b);
 
-      return Number(importableB) - Number(importableA) || compareServiceCandidate(a, b);
+      const latest = (item: ServiceCandidate) => !!item.first_seen && item.first_seen === candidates?.last_refresh && item.importable;
+      return Number(!!latest(b)) - Number(!!latest(a)) || Number(importableB) - Number(importableA) || compareServiceCandidate(a, b);
     });
-  }, [candidateCatalog, candidateCategory, candidateSort, normalizedCandidateQuery]);
+  }, [candidateCatalog, candidateCategory, candidateSort, normalizedCandidateQuery, candidates?.last_refresh]);
   const candidateTotalPages = pageCount(filteredCandidates.length, SERVICE_CANDIDATE_PAGE_SIZE);
   const safeCandidatePage = clampPage(candidatePage, candidateTotalPages);
   const pagedCandidates = useMemo(
@@ -5599,12 +5622,12 @@ function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
     }
   };
 
-  const submitJob = async (action: string, url: string) => {
+  const submitJob = async (action: string, url: string, previewId?: string) => {
     if (busyAction || awaitingJobs) return;
     setBusyAction(action);
     invalidatePreview();
     try {
-      const result = await apiFetch<JobStartResponse>(url, auth, { method: "POST", signal: AbortSignal.timeout(15_000) });
+      const result = await apiFetch<JobStartResponse>(url, auth, { method: "POST", body: previewId ? JSON.stringify({ preview_id: previewId }) : undefined, signal: AbortSignal.timeout(15_000) });
       accept(result);
     } catch (error) {
       setTaskCenterNotice(makeNotice("bad", error instanceof ApiError
@@ -5626,14 +5649,13 @@ function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
       if (generation !== previewGeneration.current) return;
       const diff = payload.diff_vs_current_advertised;
       const counts = [payload.current_advertised?.count, payload.final?.count, diff?.add_count, diff?.delete_count];
-      if (!payload.ok || !counts.every(value => Number.isSafeInteger(value) && value >= 0) ||
+      if (!payload.ok || !/^[a-f0-9]{32}$/.test(payload.preview_id) ||
+          !Number.isSafeInteger(payload.expires_in_seconds) || payload.expires_in_seconds <= 0 || !counts.every(value => Number.isSafeInteger(value) && value >= 0) ||
           payload.current_advertised.count + diff.add_count - diff.delete_count !== payload.final.count) {
         setApplyPreviewError("Сервер вернул неполный расчёт. Повторите предпросмотр.");
         return;
       }
       setApplyPreview(payload);
-      // The calculation writes a fresh module cache even though it does not publish.
-      void loadServices().catch(() => {});
     } catch (error) {
       if (generation !== previewGeneration.current) return;
       setApplyPreviewError(error instanceof ApiError && error.status < 500
@@ -5651,10 +5673,10 @@ function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
     if (applyBlocked) return;
     const diff = applyPreview?.diff_vs_current_advertised;
     const estimate = diff
-      ? `По предпросмотру: добавить ${diff.add_count}, удалить ${diff.delete_count}. Итог может измениться при новом сборе.`
-      : "Изменения не рассчитаны. Продолжить без предпросмотра?";
-    if (!confirm(`Применить маршруты? Сервер заново соберёт базу и включённые модули и обновит маршруты в GoBGP.\n\n${estimate}`)) return;
-    void submitJob("apply-update", "/api/update/job");
+      ? `По предпросмотру: добавить ${diff.add_count}, удалить ${diff.delete_count}. Сменить Community: ${diff.attribute_count ?? 0}. Повторного сбора не будет.`
+      : "Изменения не рассчитаны. Собрать свежие данные и применить без предпросмотра?";
+    if (!confirm(`Применить маршруты?\n\n${estimate}`)) return;
+    void submitJob("apply-update", "/api/update/job", applyPreview?.preview_id);
   };
 
   const cacheKnown = cache?.service_stats != null && cache.ok !== false;
@@ -5821,7 +5843,9 @@ function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
             <span className="feed-description">Поиск в Geosite не включает найденные сервисы автоматически.</span>
             <span>Всего: {formatCount(candidates.total_count)}</span>
             <span>Доступно: {formatCount(candidates.importable_count)}</span>
-            <span>В каталоге: {formatCount(candidates.existing_count)}</span>
+            {candidates.has_baseline && <span>Новых за проверку: {formatCount(candidates.new_count)}</span>}
+            {candidates.auto && <span>Следующая проверка: {candidates.next_check ? formatDate(candidates.next_check) : "ожидается"}</span>}
+            {!candidates.ok && <span className="bad">Проверка не удалась. {candidates.last_refresh ? "Показан сохранённый список." : "Свежего списка нет."}</span>}
             {candidateError && <span className="task-error feed-description">{candidateError}</span>}
           </ModuleDataRow>}
           {!candidates && !candidateLoadFailed && <span>Загрузка данных…</span>}
@@ -5869,7 +5893,7 @@ function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
           <label className="route-limit-field service-sort-field">
             <span>Сортировка</span>
             <select className="select-input" value={candidateSort} onChange={(event) => setCandidateSort(event.target.value as CandidateSortMode)}>
-              <option value="new">Сначала доступные</option>
+              <option value="new">Сначала новые</option>
               <option value="existing">Сначала в каталоге</option>
               <option value="score">По важности</option>
               <option value="az">A → Z</option>
@@ -5880,8 +5904,11 @@ function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
 
         {candidates && <div className="service-candidate-status">
           <span>Источник: {candidates?.sources?.[0]?.name ?? "v2fly/domain-list-community"}</span>
-          <span>Последнее: {candidates?.last_refresh ? formatDate(candidates.last_refresh) : "ещё не было"}</span>
+          <span>Последний успешный поиск: {candidates?.last_refresh ? formatDate(candidates.last_refresh) : "ещё не было"}</span>
           <span>Авто: {candidates.auto == null ? "нет данных" : candidates.auto ? "включено" : "выключено"}</span>
+          {candidates.has_baseline && <span>Новых за проверку: {formatCount(candidates.new_count)}</span>}
+          {candidates.auto && candidates.next_check && <span>Далее: {formatDate(candidates.next_check)}</span>}
+          <span>Добавление в каталог вручную</span>
           {candidates?.sources?.[0]?.error && <span className="bad">Ошибка источника: {candidates.sources[0].error}</span>}
         </div>}
 
@@ -5922,7 +5949,7 @@ function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
                 ? "Был в каталоге"
                 : candidate.importable === false
                   ? "Есть"
-                  : "Новый";
+                  : candidate.first_seen && candidate.first_seen === candidates?.last_refresh ? "Новый" : "Доступен";
               const candidateStatusClass = candidate.importable === false
                 ? "disabled"
                 : candidate.restorable
