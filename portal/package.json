@@ -8,7 +8,9 @@
     "dev": "vite --host 0.0.0.0",
     "test": "node scripts/test-mikrotik-logic.mjs && node scripts/test-service-status.mjs && node scripts/test-route-path.mjs",
     "test:e2e": "playwright test",
-    "build": "tsc -b && vite build",
+    "build": "npm run build:portal && npm run build:diagnostics",
+    "build:portal": "tsc -b && vite build",
+    "build:diagnostics": "vite build --mode diagnostics",
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {

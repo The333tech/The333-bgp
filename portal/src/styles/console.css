@@ -26,7 +26,7 @@ button svg { flex: none; }
 }
 .rail-brand { display: flex; align-items: center; justify-content: space-between; padding: 22px 10px 24px; }
 .network-brand { display: inline-flex; gap: 7px; align-items: center; font-size: 21px; line-height: 1.25; }
-.network-brand svg { color: var(--accent); margin-right: 2px; }
+.network-brand img { margin-right: 2px; }
 .network-brand b { font-weight: 780; }
 .network-brand span {
   color: var(--accent); font: bold 13px var(--mono); padding: 3px 5px;

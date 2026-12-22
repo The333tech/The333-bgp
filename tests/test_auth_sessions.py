@@ -1,5 +1,7 @@
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
@@ -74,6 +76,29 @@ class AuthSessionTests(unittest.TestCase):
 
     def login(self):
         return self.client.post("/auth/login", json={"password": "unit-test-password"})
+
+    def test_diagnostics_page_and_assets_require_login_and_handle_missing_build(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(main, "DIAGNOSTICS_UI", Path(directory)):
+            base = Path(directory)
+            url = "/diagnostics-ui/assets/diagnostics-AbC_14.js"
+            for path in ("/", url):
+                self.assertEqual(self.client.get(path).status_code, 401)
+            self.assertEqual(self.login().status_code, 200)
+            self.assertEqual(self.client.get("/").status_code, 503)
+            (base / "diagnostics.html").write_text("<title>Diagnostics</title>", encoding="utf-8")
+            (base / "assets").mkdir()
+            (base / "assets" / "diagnostics-AbC_14.js").write_bytes(b"/* bundle */")
+            (base / "assets" / "unexpected.json").write_bytes(b"{}")
+            page = self.client.get("/")
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("text/html", page.headers["content-type"])
+            self.assertEqual(page.headers["cache-control"], "no-store")
+            asset = self.client.get(url)
+            self.assertEqual(asset.content, b"/* bundle */")
+            self.assertIn("javascript", asset.headers["content-type"])
+            self.assertIn("private", asset.headers["cache-control"])
+            for name in ("unexpected.json", "absent.css", "nested/path.js", "foo..js"):
+                self.assertEqual(self.client.get("/diagnostics-ui/assets/" + name).status_code, 404)
 
     def test_login_uses_httponly_strict_cookie_and_returns_only_session_metadata(self) -> None:
         response = self.login()

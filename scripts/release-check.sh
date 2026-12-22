@@ -98,6 +98,11 @@ required_files=(
   "portal/scripts/test-service-status.mjs"
   "portal/scripts/test-route-path.mjs"
   "portal/src/App.tsx"
+  "portal/diagnostics.html"
+  "portal/src/diagnostics/main.tsx"
+  "portal/src/diagnostics/useDiagnostics.ts"
+  "portal/src/assets/the333-bgp.svg"
+  "portal/src/lib/updates.ts"
   "portal/src/components/useProductUpdates.ts"
   "portal/src/components/MikroTikAssistant.tsx"
   "portal/src/components/mikrotikAssistantLogic.ts"
@@ -127,6 +132,7 @@ source_required_files=(
   "scripts/release-image-matrix.py"
   "scripts/measure-image-storage.py"
   "portal/tests/route-path.spec.ts"
+  "portal/tests/diagnostics.spec.ts"
   "tests/test_auth_sessions.py"
   "tests/test_background_jobs.py"
   "tests/test_catalog_migration.py"
@@ -184,7 +190,7 @@ if [[ -d .git && "${THE333_REQUIRE_TRACKED_RELEASE_FILES:-false}" == "true" ]]; 
 fi
 
 if [[ -d .git || "${THE333_STRICT_RELEASE_TREE:-false}" == "true" ]]; then
-  for forbidden in ".env" "data" "backups" "portal/node_modules" "portal/dist" "the333ctl.sh"; do
+  for forbidden in ".env" "data" "backups" "portal/node_modules" "portal/dist" "portal/dist-diagnostics" "the333ctl.sh"; do
     if [[ -d .git ]]; then
       if git ls-files --error-unmatch "${forbidden}" >/dev/null 2>&1; then
         fail "forbidden release artifact is tracked: ${forbidden}"
@@ -204,6 +210,7 @@ grep -RIn \
     --exclude-dir=.github \
     --exclude-dir=node_modules \
     --exclude-dir=dist \
+    --exclude-dir=dist-diagnostics \
     --exclude-dir=__pycache__ \
     --exclude-dir=data \
     --exclude-dir=backups \

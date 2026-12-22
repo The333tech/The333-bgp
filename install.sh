@@ -1255,6 +1255,7 @@ fallback_backup_existing_install() {
     --exclude='./backups' \
     --exclude='./portal/node_modules' \
     --exclude='./portal/dist' \
+    --exclude='./portal/dist-diagnostics' \
     --exclude='./.git' \
     --exclude='./.venv' \
     -czf "${archive}" \

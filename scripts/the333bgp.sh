@@ -416,6 +416,7 @@ create_update_backup_archive() {
     --exclude='./backups' \
     --exclude='./portal/node_modules' \
     --exclude='./portal/dist' \
+    --exclude='./portal/dist-diagnostics' \
     -czf "${archive}" \
     -C "${PROJECT_DIR}" \
     .env VERSION CHANGELOG.md README.md docker-compose.yml docker-compose.portal.yml docker-compose.tls.yml \

@@ -210,7 +210,7 @@ test("disabled publication and incomplete previews cannot be applied; catalog se
   await expect(input).toHaveValue("Google");
   await page.locator(".module-strip").getByRole("button", { name: /Диагностика/ }).click();
   await expect(input).toHaveValue("");
-  await expect(page.locator(".service-catalog-panel select")).toHaveValue("issues");
+  await expect(page.getByRole("combobox", { name: "Сортировка" })).toHaveValue("issues");
   expect(mutations).toEqual([]);
 });
 
@@ -436,4 +436,71 @@ test("missing services API is explicitly unknown and does not invent healthy mod
   await expect(page.getByRole("alert").filter({ hasText: "Не удалось получить данные модулей" })).toContainText("Состояние модулей неизвестно");
   await expect(page.locator(".service-catalog-panel .service-data-status.ok")).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+test("catalog and discovery remember separate page sizes and reset scrolling", async ({ page, context }, testInfo) => {
+  const { services, mutations } = await installFixture(context);
+  const categories = ["adult", "ai", "cdn", "cloud", "dev", "finance", "gaming", "media",
+    "messenger", "other", "platform", "productivity", "service", "social", "video"];
+  const items = Array.from({ length: 1567 }, (_, index) => ({
+    ...services.catalog[0], id: `item-${index}`, title: `Сервис №${index}`,
+    category: categories[index % categories.length], importable: true, providers_count: 1,
+  }));
+  services.catalog = items.slice(0, 201);
+  await context.route("**/backend/api/services/candidates", route => route.fulfill({
+    json: { ok: true, candidates: items, sources: [], auto: false, time: calculatedAt },
+  }));
+  await page.setViewportSize({ width: 1658, height: 980 });
+  await page.goto("/");
+  const nav = page.locator(".nav-item").filter({ hasText: "Модули сервисов" });
+  await nav.click();
+  const views = page.getByRole("group", { name: "Списки сервисов" });
+  const control = page.getByRole("group", { name: "Постраничный просмотр" });
+  const size = control.getByRole("combobox", { name: "Карточек на странице" });
+  const cards = page.locator(".service-compact-card");
+  const next = control.getByLabel("Следующая страница");
+  await expect(cards).toHaveCount(50);
+  await expect(control).toContainText("1-50 из 201");
+  await expect(size.locator("option")).toHaveText(["25", "50", "100", "200"]);
+  await size.selectOption("200");
+  await expect(cards).toHaveCount(200);
+  await next.click();
+  await expect(cards).toHaveCount(1);
+  await expect(next).toBeDisabled();
+  await size.selectOption("25");
+  await expect(control).toContainText("1-25 из 201");
+  await views.getByText("Найденные сервисы").click();
+  await expect(cards).toHaveCount(50);
+  await expect(control).toContainText("1-50 из 1567");
+  await expect(control).toContainText("1/32");
+  const scroller = page.locator(".service-candidate-scroll");
+  await scroller.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await next.click();
+  await expect(control).toContainText("51-100 из 1567");
+  await expect(scroller).toHaveJSProperty("scrollTop", 0);
+  await size.selectOption("200");
+  await expect(cards).toHaveCount(200);
+  await size.selectOption("100");
+  await expect(cards).toHaveCount(100);
+  await next.click();
+  await page.getByPlaceholder("Поиск по найденным").fill("item-1566");
+  await expect(cards).toHaveCount(1);
+  await expect(control).toContainText("1-1 из 1");
+  await page.getByPlaceholder("Поиск по найденным").fill("xyz-no-match");
+  await expect(cards).toHaveCount(0);
+  await expect(control).toContainText("0-0 из 0");
+  await expect(next).toBeDisabled();
+  await page.reload();
+  await nav.click();
+  await expect(size).toHaveValue("25");
+  await views.getByText("Найденные сервисы").click();
+  await expect(size).toHaveValue("100");
+  const toolbar = page.locator(".service-category-toolbar");
+  for (const width of [1658, 1024, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    await toolbar.screenshot({ path: testInfo.outputPath(`page-size-${width}.png`) });
+    expect(await toolbar.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    expect(await control.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  }
+  expect(mutations).toEqual([]);
 });

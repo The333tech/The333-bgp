@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-diagnostics/
 .vite/
 *.tsbuildinfo
 npm-debug.log*

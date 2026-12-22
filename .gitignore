@@ -12,6 +12,7 @@
 # Frontend build/dependencies.
 /portal/node_modules/
 /portal/dist/
+/portal/dist-diagnostics/
 /portal/.vite/
 *.tsbuildinfo
 

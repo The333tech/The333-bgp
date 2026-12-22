@@ -45,7 +45,7 @@ body :is(.panel-title h2, .metric-label, .ops-attention-main strong, .ops-module
 body .panel-title { gap: 12px; }
 body .panel-title h2 { font-size: 17px; line-height: 1.3; }
 body .panel-subtitle { color: var(--text-3); font-size: 13px; line-height: 1.5; }
-body :is(.metric-card, .panel-card, .service-card, .module-card, .source-card,
+body :is(.metric-card, .panel-card, .service-card, .source-card,
     .mikrotik-code-panel, .product-update-dialog, [role=dialog], .password-recovery-modal) {
   background-color: var(--panel-1); border-radius: 8px; border-color: var(--border-1);
   box-shadow: none;
@@ -57,7 +57,7 @@ body :is([role=dialog], .product-update-dialog, .password-recovery-modal, .backu
   border: 1px solid var(--border-2);
   border-radius: 8px;
 }
-body :is(.info-tip, .info-icon) { color: var(--text-3); }
+body :is(.info-icon-tip, .info-icon) { color: var(--text-3); }
 body .metric-card { border-radius: 0; border: 0; background: none; padding: 14px 18px; min-height: 98px; }
 body .metric-card-button:hover { background-color: var(--panel-2); }
 body .metric-value { font-size: 26px; font-weight: 630; line-height: 1.2; margin-top: 6px; }
@@ -113,16 +113,7 @@ body .blue { color: var(--blue); }
 /* Publication overview and independent health signals. */
 .ops-dashboard { display: grid; gap: 16px; }
 .ops-hero-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 22px; }
-/* The full status opens the hint, not just the usual 14px info mark. */
-.ops-hero-facts .info-tip.ops-hero-fact-tip {
-  width: auto !important;
-  height: auto !important;
-  max-width: 100%;
-  border: 0 !important;
-  border-radius: 3px !important;
-  opacity: 1 !important;
-}
-.ops-hero-fact-tip:focus-visible { outline: 2px solid currentColor !important; outline-offset: 3px; }
+.ops-hero-fact-tip { max-width: 100%; border-radius: 3px; }
 .ops-hero-fact-tip:is(:hover, :focus-visible, .pinned) .ops-hero-fact-info { background: var(--panel-2); }
 .ops-hero-fact {
   display: inline-flex; gap: 7px; align-items: center;

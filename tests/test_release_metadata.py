@@ -71,7 +71,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         install_doc = (ROOT / "docs" / "INSTALL.md").read_text(encoding="utf-8")
         security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
-        app = (ROOT / "portal" / "src" / "App.tsx").read_text(encoding="utf-8")
+        app = (ROOT / "portal" / "src" / "lib" / "updates.ts").read_text(encoding="utf-8")
 
         self.assertIn(f"PRODUCT_VERSION={version}", env_example)
         self.assertIn(f"PRODUCT_CHANNEL={channel}", env_example)

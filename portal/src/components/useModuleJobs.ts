@@ -35,6 +35,16 @@ export type JobStartResponse = {
   time?: string;
 };
 
+export function jobStatusLabel(status?: PortalJobStatus): string {
+  if (status === "queued") return "в очереди";
+  if (status === "running") return "выполняется";
+  if (status === "cancel_requested") return "остановка";
+  if (status === "succeeded") return "готово";
+  if (status === "failed") return "ошибка";
+  if (status === "cancelled") return "отменено";
+  return "неизвестно";
+}
+
 export function jobIsActive(job?: PortalJob): boolean {
   return ["queued", "running", "cancel_requested"].includes(job?.status ?? "");
 }

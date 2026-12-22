@@ -16,6 +16,14 @@ RUN apk add --no-cache ca-certificates git
 COPY docker/build-gobgp.sh /usr/local/bin/build-gobgp
 RUN /bin/sh /usr/local/bin/build-gobgp
 
+FROM --platform=$BUILDPLATFORM node:24.22.1-alpine3.24@sha256:06d7adf3e0ef61a13f1d28682726366f97a15aa1888c934d3ecec86c33918b53 AS diagnostics-builder
+WORKDIR /ui
+COPY portal/package.json portal/package-lock.json ./
+RUN npm ci
+COPY portal/diagnostics.html portal/vite.config.ts portal/tsconfig.json ./
+COPY portal/src ./src
+RUN npm run build:diagnostics
+
 FROM python:3.13.18-alpine3.24@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS runtime
 
 ARG PRODUCT_VERSION=dev
@@ -49,6 +57,7 @@ COPY --from=gobgp-builder /out/gobgp /usr/local/bin/gobgp
 COPY requirements.txt /app/requirements.txt
 RUN pip install --disable-pip-version-check --no-cache-dir --root-user-action=ignore --require-hashes -r /app/requirements.txt
 
+COPY --from=diagnostics-builder /ui/dist-diagnostics /app/portal/dist-diagnostics
 COPY app /app/app
 COPY VERSION /app/VERSION
 COPY docker/backend-entrypoint.sh /entrypoint.sh

@@ -20,7 +20,6 @@ import {
   isTcpMd5Key,
   parseRouterFacts,
   PREFLIGHT_COMMANDS,
-  RouterFacts,
   versionAtLeast,
 } from "./mikrotikAssistantLogic";
 

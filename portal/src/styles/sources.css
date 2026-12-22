@@ -1,0 +1,116 @@
+
+.sources-table {
+  min-width: 0 !important;
+  width: 100% !important;
+  table-layout: fixed !important;
+}
+
+.sources-table th:nth-child(1),
+.sources-table td:nth-child(1) {
+  width: 44% !important;
+}
+
+.sources-table th:nth-child(2),
+.sources-table td:nth-child(2) {
+  width: 44% !important;
+}
+
+.sources-table th:nth-child(3),
+.sources-table td:nth-child(3) {
+  width: 12% !important;
+}
+
+.sources-table .row-actions {
+  justify-content: flex-end !important;
+  flex-wrap: nowrap !important;
+}
+
+.source-meta-row,
+.mobile-source-meta {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 6px !important;
+}
+
+.source-meta-row {
+  margin-top: 10px;
+}
+
+.source-meta-pill {
+  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border: 1px solid var(--border-1);
+  border-radius: 999px;
+  color: var(--text-2);
+  background: rgba(255, 255, 255, 0.045);
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 1;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+.source-meta-pill.status.enabled {
+  color: var(--ok);
+  border-color: rgba(61, 220, 132, 0.26);
+  background: var(--ok-soft);
+}
+
+.source-meta-pill.status.disabled {
+  color: var(--text-3);
+}
+
+.source-meta-pill.type.source-type-url {
+  color: #cde8ff;
+  border-color: rgba(96, 180, 255, 0.2);
+  background: rgba(96, 180, 255, 0.07);
+}
+
+.source-meta-pill.type.source-type-static {
+  color: #f3d7ff;
+  border-color: rgba(214, 132, 255, 0.18);
+  background: rgba(214, 132, 255, 0.07);
+}
+
+.source-meta-pill.group,
+.source-meta-pill.priority {
+  color: var(--text-3);
+  max-width: 100%;
+}
+
+.sources-table .mono-cell.scroll-drag-x,
+.mobile-source-card .mono-cell.scroll-drag-x {
+  display: block !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  overflow-wrap: normal !important;
+  text-overflow: clip !important;
+  white-space: nowrap !important;
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+  -webkit-overflow-scrolling: touch !important;
+}
+
+.sources-table .mono-cell.scroll-drag-x::-webkit-scrollbar,
+.mobile-source-card .mono-cell.scroll-drag-x::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+.mobile-source-meta span.source-meta-pill {
+  padding: 0 8px !important;
+}
+
+@media (max-width: 680px) {
+  .mobile-row-actions {
+    display: flex !important;
+    justify-content: flex-end !important;
+  }
+}
