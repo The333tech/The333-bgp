@@ -6295,7 +6295,9 @@ async def index(_: str = Depends(require_auth)) -> FileResponse:
 
 @app.get("/diagnostics-ui/assets/{name}", include_in_schema=False)
 async def diagnostics_asset(name: str, _: str = Depends(require_auth)) -> FileResponse:
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+\.(?:js|css|svg)", name):
+    stem, _, ext = name.rpartition(".")
+    if (len(name) > 255 or ext not in {"js", "css", "svg"} or not stem or not stem.isascii()
+            or not all(c.isalnum() or c in "_-" for c in stem)):
         raise HTTPException(status_code=404)
     asset = DIAGNOSTICS_UI / "assets" / name
     if not asset.is_file() or asset.is_symlink():

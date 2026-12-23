@@ -18,7 +18,7 @@ RUN /bin/sh /usr/local/bin/build-gobgp
 
 FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 AS runtime
 
-ARG GOBGP_CORE_IMAGE_VERSION=4.9.0-r4
+ARG GOBGP_CORE_IMAGE_VERSION=4.9.0-r5
 ARG GOBGP_VERSION=v4.9.0
 ARG GOBGP_TAG_REF=96ef11aedd066031f1bacb2c587baaa769ba07eb
 ARG GOBGP_REF=01c5c4c27f9a1ac3b5927f433b5115f9b0eee791
@@ -38,6 +38,7 @@ LABEL org.opencontainers.image.title="The333-BGP Core" \
       org.opencontainers.image.the333.gobgp.modules="x-net:${GOBGP_X_NET_VERSION};x-sys:${GOBGP_X_SYS_VERSION};x-text:${GOBGP_X_TEXT_VERSION};grpc:${GOBGP_GRPC_VERSION}"
 
 RUN apk upgrade --no-cache \
+    && apk add --no-cache 'busybox>=1.37.0-r35' \
     && apk add --no-cache ca-certificates tzdata \
     && update-ca-certificates
 

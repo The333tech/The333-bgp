@@ -24,6 +24,7 @@ COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/dist /usr/share/nginx/html
 
 RUN apk upgrade --no-cache \
+    && apk add --no-cache 'busybox>=1.37.0-r35' \
     && sed -i '/^[[:space:]]*user[[:space:]]/d' /etc/nginx/nginx.conf
 
 EXPOSE 8080 8443

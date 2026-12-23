@@ -76,7 +76,7 @@ CI собирает и запускает основные образы на **�
 ```bash
 python3 tests/runtime_resource_smoke.py \
   --engine-image docker:29.8.2-dind \
-  --core-image the333-bgp-core:4.9.0-r4 \
+  --core-image the333-bgp-core:4.9.0-r5 \
   --backend-image the333-bgp-backend:dev \
   --portal-image the333-bgp-portal:dev
 ```

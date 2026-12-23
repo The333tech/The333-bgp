@@ -97,7 +97,7 @@ class AuthSessionTests(unittest.TestCase):
             self.assertEqual(asset.content, b"/* bundle */")
             self.assertIn("javascript", asset.headers["content-type"])
             self.assertIn("private", asset.headers["cache-control"])
-            for name in ("unexpected.json", "absent.css", "nested/path.js", "foo..js"):
+            for name in ("unexpected.json", "absent.css", "nested/path.js", "foo..js", ".js", "-" * 256 + ".js"):
                 self.assertEqual(self.client.get("/diagnostics-ui/assets/" + name).status_code, 404)
 
     def test_login_uses_httponly_strict_cookie_and_returns_only_session_metadata(self) -> None:

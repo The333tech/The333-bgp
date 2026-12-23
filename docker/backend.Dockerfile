@@ -48,6 +48,7 @@ LABEL org.opencontainers.image.title="The333-BGP Backend" \
       org.opencontainers.image.the333.gobgp.modules="x-net:${GOBGP_X_NET_VERSION};x-sys:${GOBGP_X_SYS_VERSION};x-text:${GOBGP_X_TEXT_VERSION};grpc:${GOBGP_GRPC_VERSION}"
 
 RUN apk upgrade --no-cache \
+    && apk add --no-cache 'busybox>=1.37.0-r35' \
     && apk add --no-cache ca-certificates tzdata \
     && update-ca-certificates
 
