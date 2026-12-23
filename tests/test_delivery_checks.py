@@ -9,10 +9,26 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from delivery_smoke import DeliverySmoke, REPOSITORIES, candidate_archive, extract, fetch, validate_refs, verify_release_assets
+from delivery_smoke import (
+    DeliverySmoke, REPOSITORIES, candidate_archive, extract, fetch, published_baseline, validate_refs, verify_release_assets,
+)
 
 
 class DeliveryCheckTests(unittest.TestCase):
+    def test_published_upgrade_baseline_uses_versions_not_api_order(self):
+        releases = [{"tag_name": tag} for tag in ("v0.9b", "v0.97.2b", "v0.98b", "v0.97.11b", "v0.99b", "other")]
+        releases.append({"tag_name": "v0.97.12b", "draft": True})
+        self.assertEqual(published_baseline(releases, "0.98b"), "0.97.11b")
+        self.assertEqual(published_baseline(releases[::-1], "0.98b"), "0.97.11b")
+
+    def test_upgrade_with_only_one_published_release(self):
+        releases = [{"tag_name": "v0.97b"}]
+        for target in ("0.97.1b", "0.97", "0.98b", "9000.1b"):
+            self.assertEqual(published_baseline(releases, target), "0.97b")
+        for items in ([], releases):
+            with self.assertRaisesRegex(RuntimeError, "no published predecessor"):
+                published_baseline(items, "0.97b")
+
     def test_destructive_test_is_disabled_on_normal_hosts(self):
         for environment in ({}, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"}):
             with self.subTest(environment=environment), patch.dict(os.environ, environment, clear=True):

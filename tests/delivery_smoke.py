@@ -79,6 +79,28 @@ def fetch(url):
     return data
 
 
+def published_baseline(releases, target):
+    """Use the newest published predecessor, not API order or an archived tag."""
+    def key(version):
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}b?", version):
+            return None
+        numbers = [int(n) for n in version.removesuffix("b").split(".")]
+        return (*numbers, *([0] * (3 - len(numbers))), not version.endswith("b"))
+
+    ceiling = key(target)
+    require(ceiling is not None, "invalid target version")
+    eligible = {}
+    for release in releases:
+        if release.get("draft"):
+            continue
+        version = str(release.get("tag_name", "")).removeprefix("v")
+        rank = key(version)
+        if rank is not None and rank < ceiling:
+            eligible[rank] = version
+    require(eligible, "no published predecessor available for upgrade check")
+    return eligible[max(eligible)]
+
+
 def verified_previous(version, destination):
     require(bool(re.fullmatch(r"[0-9]+(?:\.[0-9]+)*b?", version)), "invalid previous version")
     release = json.loads(fetch(f"https://api.github.com/repos/The333tech/The333-bgp/releases/tags/v{version}"))
@@ -341,7 +363,12 @@ class DeliverySmoke:
         self.remove_runtime()
         previous_dir = self.temp / "previous"
         previous_dir.mkdir()
-        previous_archive, _old_images = verified_previous(self.args.previous_release, previous_dir)
+        previous = self.args.previous_release
+        if not previous:
+            releases = json.loads(fetch("https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=100"))
+            # Candidate checks use a synthetic higher version, so the current release is eligible.
+            previous = published_baseline(releases, current if self.args.release_assets else "9000.1b")
+        previous_archive, _old_images = verified_previous(previous, previous_dir)
         api = self.install(previous_archive)
         api.call("/api/runtime-settings", {"route_auto_update": {"enabled": False}, "automatic_backup": {"enabled": False}}, method="PUT")
         api.call("/api/sources", [{"name": "delivery-static", "type": "static", "enabled": True, "prefixes": ["1.1.1.0/24"]}], method="PUT")
@@ -420,7 +447,7 @@ class DeliverySmoke:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--images-dir", type=Path, required=True)
-    parser.add_argument("--previous-release", default="0.92b")
+    parser.add_argument("--previous-release")
     parser.add_argument("--release-assets", type=Path)
     args = parser.parse_args()
     smoke = DeliverySmoke(args)
