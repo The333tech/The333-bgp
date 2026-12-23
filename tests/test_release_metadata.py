@@ -71,7 +71,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         install_doc = (ROOT / "docs" / "INSTALL.md").read_text(encoding="utf-8")
         security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
-        app = (ROOT / "portal" / "src" / "App.tsx").read_text(encoding="utf-8")
+        app = (ROOT / "portal" / "src" / "lib" / "updates.ts").read_text(encoding="utf-8")
 
         self.assertIn(f"PRODUCT_VERSION={version}", env_example)
         self.assertIn(f"PRODUCT_CHANNEL={channel}", env_example)
@@ -182,7 +182,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.assertIn("BGP_DOCKER_BRIDGE_HOPS=1", env_example)
         self.assertIn('elif [ "${BGP_TTL_SECURITY_ENABLED}" = "true" ]; then', entrypoint)
         self.assertIn('direct_transport_ttl=$((BGP_DOCKER_BRIDGE_HOPS + 1))', entrypoint)
-        self.assertIn("GTSM requires matching TTL security on MikroTik", installer)
+        self.assertIn("GTSM требует такой же настройки TTL на MikroTik", installer)
 
     def test_auth_proxy_config_values_are_not_logged_raw(self) -> None:
         app = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
@@ -202,7 +202,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.assertNotIn("python", gobgp.lower())
         self.assertNotIn("VCS_REF", core_service)
         self.assertIn('org.opencontainers.image.revision="${GOBGP_REF}"', gobgp)
-        self.assertIn("GOBGP_CORE_IMAGE_VERSION=4.9.0-r4", gobgp)
+        self.assertIn("GOBGP_CORE_IMAGE_VERSION=4.9.0-r5", gobgp)
         portal_dockerfile = (ROOT / "portal" / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("apk upgrade --no-cache", portal_dockerfile)
         self.assertIn("user[[:space:]]", portal_dockerfile)
@@ -306,7 +306,7 @@ class ReleaseMetadataTests(unittest.TestCase):
 
         self.assertEqual(compose.count("GOBGP_VERSION: v4.9.0"), 2)
         self.assertNotIn("GOBGP_VERSION: v4.7.0", compose)
-        self.assertIn("GOBGP_CORE_IMAGE_VERSION:-4.9.0-r4", compose)
+        self.assertIn("GOBGP_CORE_IMAGE_VERSION:-4.9.0-r5", compose)
 
         self.assertIn('rev-parse "refs/tags/${GOBGP_VERSION}"', build_script)
         self.assertIn('test "$(git -C /src/gobgp rev-parse HEAD)" = "${GOBGP_REF}"', build_script)

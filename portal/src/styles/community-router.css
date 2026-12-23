@@ -1,0 +1,194 @@
+.community-mikrotik-panel {
+  display: grid;
+  gap: 14px;
+}
+
+.community-mikrotik-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.community-mikrotik-grid > div,
+.community-mikrotik-row {
+  min-width: 0;
+  padding: 12px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border-1);
+}
+
+.community-mikrotik-grid span {
+  display: block;
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 850;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.community-mikrotik-grid strong {
+  display: block;
+  margin-top: 7px;
+  color: var(--text-1);
+  font-size: 15px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.community-mikrotik-grid small,
+.community-mikrotik-row small {
+  display: block;
+  margin-top: 7px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.community-mikrotik-profile-list {
+  display: grid;
+  gap: 8px;
+}
+
+.community-mikrotik-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.9fr) minmax(136px, max-content) minmax(220px, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.community-mikrotik-row strong {
+  display: block;
+  color: var(--text-1);
+  font-size: 13px;
+}
+
+.community-mikrotik-row code {
+  justify-self: start;
+  padding: 7px 9px;
+  border-radius: 10px;
+  color: #fff0c2;
+  background: rgba(200, 134, 22, 0.12);
+  border: 1px solid rgba(242, 170, 43, 0.2);
+  font-size: 12px;
+}
+
+.community-mikrotik-code {
+  margin-top: 0;
+  max-height: none;
+}
+
+.community-mikrotik-actions {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) minmax(220px, 0.7fr) auto;
+  align-items: start;
+  gap: 10px;
+}
+
+.community-mikrotik-actions .field {
+  gap: 5px;
+  margin-bottom: 0;
+}
+
+.community-mikrotik-actions .field > span {
+  min-height: 15px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.community-mikrotik-actions .field > small {
+  color: var(--text-3);
+  font-size: 10px;
+  line-height: 1.3;
+}
+
+.community-mikrotik-actions .select-input,
+.community-mikrotik-actions .field > input {
+  min-height: 44px;
+  border-radius: 13px;
+}
+
+.community-mikrotik-actions .small-action-button {
+  min-height: 44px;
+  margin-top: 20px;
+}
+
+.updates-disabled-note {
+  margin-top: 12px;
+  line-height: 1.45;
+}
+
+.updates-disabled-note code {
+  color: #fff0c2;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 860px) {
+  .community-mikrotik-grid,
+  .community-mikrotik-row,
+  .community-mikrotik-actions {
+    grid-template-columns: 1fr;
+  }
+
+  .community-mikrotik-row code {
+    justify-self: stretch;
+    text-align: center;
+  }
+
+  .community-mikrotik-actions .small-action-button {
+    margin-top: 0;
+  }
+}
+
+.ops-update-grid {
+  grid-template-columns: 1fr !important;
+  gap: 0 !important;
+}
+
+.ops-update-grid > div {
+  min-height: 0 !important;
+  display: grid !important;
+  grid-template-columns: minmax(0, 0.72fr) minmax(0, 1fr) !important;
+  align-items: center !important;
+  gap: 14px !important;
+  padding: 10px 0 !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--border-1) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+}
+
+.ops-update-grid > div:last-child {
+  border-bottom: 0 !important;
+}
+
+.ops-update-grid span {
+  font-size: 12px !important;
+  font-weight: 760 !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
+}
+
+.ops-update-grid strong {
+  justify-self: end !important;
+  max-width: 100% !important;
+  font-size: 14px !important;
+  text-align: right !important;
+}
+
+.community-quick-guide strong {
+  white-space: normal !important;
+}
+
+.community-hero-panel .source-actions-toolbar .ghost-button,
+.community-hero-panel .source-actions-toolbar .primary-button {
+  min-height: 40px !important;
+}
+
+.updates-version-list + .updates-actions {
+  margin-top: 14px !important;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-1);
+}

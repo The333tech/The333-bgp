@@ -38,6 +38,13 @@ npm audit --omit=dev --audit-level=moderate
 npm audit --audit-level=high
 ```
 
+Оба интерфейса используют один проект React и TypeScript. Страницы основного портала находятся в `portal/src/pages`, общие компоненты в `portal/src/components`, стили по разделам в `portal/src/styles`. Каталог и поиск запоминают размер страницы отдельно в браузере (по умолчанию 50, варианты 25/50/100/200).
+
+- `npm run build` проверяет типы и собирает оба интерфейса. Для проверки в браузере выполни `npm run test:e2e` с установленным Edge на Windows или Chromium для Playwright на Linux.
+- `npm run build:portal` создаёт `portal/dist` для nginx на порту 8090.
+- `npm run build:diagnostics` создаёт `portal/dist-diagnostics` из `portal/src/diagnostics`. При локальном запуске API из исходников собери диагностику перед открытием корневой страницы на 8088. Недостающая сборка даёт 503 для страницы, но не блокирует API.
+- Docker собирает диагностику на отдельной стадии и копирует в образ Backend только статические файлы. Страница и её ресурсы требуют авторизации, не зависят от nginx и обращаются к API на том же порту. Node.js в рабочих контейнерах не нужен.
+
 Для Docker, установщика или runtime дополнительно проверь Compose-конфигурацию и сборку затронутых образов. Не выполняй тестовое применение маршрутов на рабочем роутере без backup, Safe Mode и независимого доступа к MikroTik.
 
 Для изменения ротации есть отдельная Linux-проверка на **локальном тестовом Docker**, не на рабочей VM:
@@ -69,7 +76,7 @@ CI собирает и запускает основные образы на **�
 ```bash
 python3 tests/runtime_resource_smoke.py \
   --engine-image docker:29.8.2-dind \
-  --core-image the333-bgp-core:4.9.0-r4 \
+  --core-image the333-bgp-core:4.9.0-r5 \
   --backend-image the333-bgp-backend:dev \
   --portal-image the333-bgp-portal:dev
 ```

@@ -6,4 +6,13 @@
 !app/**
 !docker/
 !docker/**
+!portal/
+portal/*
+!portal/package.json
+!portal/package-lock.json
+!portal/diagnostics.html
+!portal/tsconfig.json
+!portal/vite.config.ts
+!portal/src/
+!portal/src/**
 runtime/

@@ -151,17 +151,23 @@ test("source preview distinguishes blocked, cached and fresh lists", async ({ pa
   await context.route("**/backend/api/sources/preview/feed", (route) => route.fulfill({ json: {
     ok: state !== "failed", source: { name: "feed", enabled: false },
     stat: { stale: state === "cached" },
+    summary: { final_count: 936 }, coverage: { exact: 641, covered: 295, partial: 0, outside: 0 },
     safety: { ok: state !== "failed", warnings: state === "fresh" ? [] : [state === "cached" ? "Возраст: 12 мин." : "Сбой DNS"] },
   } }));
   await page.goto("/");
   await page.getByRole("button", { name: "Источники маршрутов", exact: true }).click();
   const modal = page.getByRole("dialog", { name: "Предпросмотр feed" });
-  for (const [mode, label] of [["failed", "сбор не завершён"], ["cached", "из кэша"], ["fresh", "можно добавить"]]) {
+  for (const [mode, label] of [["failed", "сбор не завершён"], ["cached", "из кэша"], ["fresh", "источник выключен"]]) {
     state = mode;
     await page.locator(".source-preview-button").click();
     await expect(modal.locator(".pill")).toHaveText(label);
     await expect(modal.getByRole("button", { name: "Включить и применить" })).toBeEnabled({ enabled: mode !== "failed" });
     if (mode !== "fresh") await expect(modal).toContainText(mode === "failed" ? "Сбой DNS" : "Возраст: 12 мин.");
+    if (mode === "fresh") {
+      await expect(modal).toContainText("уже покрыты");
+      await expect(modal).toContainText("295");
+      await expect(modal).not.toContainText("+295");
+    }
     await modal.locator(".timezone-actions .ghost-button").click();
   }
 });
@@ -180,6 +186,40 @@ test("structured readiness 503 preserves independent status and route failure", 
   await page.getByRole("button", { name: "Подключения", exact: true }).click();
   await expect(page.locator(".compact-summary-grid")).toContainText("пиры: нет данных");
   await expect(page.locator(".compact-summary-grid")).toContainText("42");
+});
+
+test("dashboard status hints fit their labels and wrap as whole items", async ({ page, context }, testInfo) => {
+  await degradedFixture(context, { readinessStatus: 503, diagnosticsStatus: 200 });
+  await page.goto("/");
+  const facts = page.getByLabel("Ключевые показатели дашборда");
+  const attention = facts.getByRole("button", { name: /^Подробности: Внимание: [1-9]/ });
+  await expect(attention).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [1658, 540, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    await facts.screenshot({ path: testInfo.outputPath(`dashboard-facts-${width}.png`) });
+    const problems = await facts.evaluate((row) => {
+      const bounds = row.getBoundingClientRect();
+      const items = Array.from(row.querySelectorAll(".ops-hero-fact"));
+      return items.filter((item, index) => {
+        const label = item.getBoundingClientRect();
+        const hit = (item.closest('[role="button"]') ?? item).getBoundingClientRect();
+        const text = document.createRange();
+        text.selectNodeContents(item.firstChild!);
+        return text.getClientRects().length > 1 || hit.left < bounds.left || hit.right > bounds.right ||
+          label.left < hit.left || label.right > hit.right || label.top < hit.top || label.bottom > hit.bottom ||
+          items.slice(0, index).some((other) => {
+            const prev = other.getBoundingClientRect();
+            return prev.right > label.left && prev.bottom > label.top && prev.top < label.bottom;
+          });
+      }).map((item) => item.textContent);
+    });
+    expect(problems, `Clipped or overlapping statuses at ${width}px`).toEqual([]);
+  }
+  await attention.press("Enter");
+  await expect(page.getByRole("tooltip")).toContainText("Требует внимания");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("tooltip")).toBeHidden();
 });
 
 test("one failed endpoint cannot hide successful data or turn unknown RIB green", async ({ page, context }) => {
@@ -237,4 +277,98 @@ test("peer sessions are distinct from daemon availability and do not change read
   await page.reload();
   await expect(facts).toContainText("BGP: пиры: нет данных");
   await expect(page.locator(".ops-status-card")).toContainText("GoBGP доступен");
+});
+
+test("the route map selects the failed stage and links to the relevant view", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 503, diagnosticsStatus: 200 });
+  await page.goto("/");
+  const map = page.getByLabel("Схема публикации маршрутов");
+  await expect(map.getByRole("button", { pressed: true })).toContainText("Сбор маршрутов");
+  await expect(map).toContainText("Сбор не выполнен");
+  await expect(page.locator(".ops-status-heading").first()).toContainText("Требует внимания");
+  await map.getByRole("button", { name: /Источники/ }).click();
+  await expect(map.getByRole("button", { pressed: true })).toContainText("Источники");
+  await map.getByRole("button", { name: "К источникам" }).click();
+  await expect(page.locator(".source-card")).toContainText("manual");
+  const help = page.getByRole("button", { name: "Справка: Предпросмотр источника manual" });
+  await help.press("Enter");
+  await expect(page.getByRole("tooltip")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await help.press("Escape");
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  for (const width of [1440, 1024, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.locator(".source-card").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
+  await page.getByRole("button", { name: "Дашборд", exact: true }).click();
+  await map.getByRole("button", { name: "К истории" }).click();
+  await expect(page.locator(".history-entry").first()).toBeVisible();
+});
+
+test("the route map distinguishes confirmed and uncertain pauses even without readiness", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 503, invalidReady: true, diagnosticsStatus: 200 });
+  let confirmed = false;
+  await context.route("**/backend/api/diagnostics", route => route.fulfill({ json: {
+    ok: true, gobgp_ready: true, gobgp_rib_count: 42, last_status: { apply: { advertised_count: 42 } },
+    publication: { mode: "paused", confirmed },
+    bgp_sessions: { available: true, configured: 1, enabled: 1, established: 1, disabled: 0, unknown: 0 },
+  } }));
+  await page.goto("/");
+  const map = page.getByLabel("Схема публикации маршрутов");
+  const facts = page.getByLabel("Ключевые показатели дашборда");
+  await expect(facts).toContainText("пауза не подтверждена");
+  await expect(facts).not.toContainText("синхронно");
+  await expect(map.getByRole("button", { name: /Пиры BGP/ })).toContainText("Не подтверждено");
+  await expect(map.locator(".atlas-stop-note")).toHaveCount(0);
+  confirmed = true;
+  await page.reload();
+  await expect(map).toContainText("Публикация приостановлена");
+  await expect(facts).toContainText("BGP: пауза");
+  await expect(page.locator(".published-stat")).toContainText("Пауза");
+  await expect(map.locator(".atlas-link.connected")).toHaveCount(0);
+});
+
+test("community commands require a valid enabled profile and the exact connection name", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 200, diagnosticsStatus: 200 });
+  const profiles = ["64512:1", "64512:2:1", "64512:3:1"].map((community, i) => ({
+    id: "p" + i, title: "Test " + i, community, enabled: i !== 1, sources: [], services: [],
+  }));
+  await context.route("**/backend/api/communities", route => route.fulfill({ json: {
+    ok: true, config: { profiles }, default_community: "64512:100",
+  } }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Комьюнити", exact: true }).click();
+  const panel = page.locator(".community-mikrotik-actions");
+  const copy = panel.getByRole("button", { name: "Скопировать команды" });
+  const commands = page.locator(".community-mikrotik-code");
+  await expect(page.getByText(/Исправьте Large Community/)).toBeVisible();
+  await expect(copy).toBeDisabled();
+  await panel.locator("select").selectOption("p1");
+  await expect(copy).toBeDisabled();
+  await panel.locator("select").selectOption("p2");
+  await expect(copy).toBeEnabled();
+  await panel.locator("input").fill("invalid connection");
+  await expect(copy).toBeDisabled();
+  await expect(commands).toHaveCount(0);
+  await panel.locator("input").fill("profile-A");
+  await expect(copy).toBeEnabled();
+  await expect(commands).toContainText('name="profile-A"');
+  await expect(commands).toContainText("64512:3:1");
+});
+
+test("the trend only uses successful collections and remains visible for unchanged counts", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 200, diagnosticsStatus: 200 });
+  await context.route("**/backend/api/update-history", route => route.fulfill({ json: {
+    ok: true, count: 3, history: [42, 500, 42].map((final_count, i) => ({
+      final_count, ok: i !== 1, trigger: "manual", time: new Date(i * 60000).toISOString(),
+    })),
+  } }));
+  await page.goto("/");
+  const trend = page.getByRole("img", { name: /Итоги последних сборов: 2.*Минимум: 42, максимум: 42/ });
+  await expect(trend).toBeVisible();
+  const points = await trend.locator("polyline").evaluate(line =>
+    Array.from((line as SVGPolylineElement).points, point => [point.x, point.y]));
+  expect(points).toHaveLength(2);
+  expect(points[0][0]).toBeLessThan(points[1][0]);
+  expect(points[0][1]).toBe(points[1][1]);
 });

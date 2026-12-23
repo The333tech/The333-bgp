@@ -1,0 +1,408 @@
+.mikrotik-page {
+  display: grid;
+  gap: 18px;
+}
+
+.mikrotik-guide-panel {
+  min-height: 0;
+}
+
+.mikrotik-steps {
+  margin-top: 16px;
+}
+
+.mikrotik-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.mikrotik-code-panel {
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid var(--border-1);
+  border-radius: var(--radius-lg);
+  background: rgba(255, 255, 255, 0.045);
+  box-shadow: var(--shadow-card);
+}
+
+.mikrotik-code-panel:last-child {
+  grid-column: 1 / -1;
+}
+
+.mikrotik-copy-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.mikrotik-manual-copy-modal {
+  width: min(900px, 100%);
+  max-height: min(86vh, 900px);
+  display: grid;
+  gap: 14px;
+  overflow: hidden;
+}
+
+.mikrotik-manual-copy-modal .panel-title {
+  margin-bottom: 0;
+}
+
+.mikrotik-manual-copy-text {
+  width: 100%;
+  min-height: min(58vh, 560px);
+  resize: vertical;
+  padding: 14px;
+  border: 1px solid var(--border-1);
+  border-radius: 14px;
+  outline: 0;
+  overflow: auto;
+  color: var(--text-1);
+  background: rgba(0, 0, 0, 0.3);
+  font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre;
+}
+
+.mikrotik-manual-copy-text:focus {
+  border-color: rgba(200, 134, 22, 0.68);
+  box-shadow: 0 0 0 3px rgba(200, 134, 22, 0.1);
+}
+
+.mikrotik-code {
+  margin-top: 14px;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre;
+}
+
+.mikrotik-assistant-head {
+  display: grid;
+  gap: 12px;
+}
+
+.mikrotik-assistant-head .panel-title,
+.mikrotik-code-title {
+  margin-bottom: 0;
+}
+
+.mikrotik-assistant-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(360px, 0.9fr);
+  gap: 18px;
+  align-items: stretch;
+}
+
+.mikrotik-preflight-panel,
+.mikrotik-result-panel {
+  min-height: 0;
+}
+
+.mikrotik-preflight-input {
+  width: 100%;
+  min-height: 230px;
+  max-height: 420px;
+  resize: vertical;
+  padding: 13px 14px;
+  border: 1px solid var(--border-1);
+  border-radius: 14px;
+  outline: 0;
+  color: var(--text-1);
+  background: rgba(0, 0, 0, 0.26);
+  font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.mikrotik-preflight-input:focus {
+  border-color: rgba(200, 134, 22, 0.58);
+}
+
+.mikrotik-safe-note {
+  margin-top: 9px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.mikrotik-state-icon {
+  flex: 0 0 auto;
+  color: #f2aa2b;
+}
+
+.mikrotik-state-icon.ok {
+  color: #72e89f;
+}
+
+.mikrotik-state-icon.bad {
+  color: #ff7970;
+}
+
+.mikrotik-facts-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 0;
+}
+
+.mikrotik-scenario-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.mikrotik-scenario-card {
+  min-width: 0;
+  min-height: 116px;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  align-content: start;
+  gap: 7px 9px;
+  padding: 13px;
+  border: 1px solid var(--border-1);
+  border-radius: 14px;
+  color: var(--text-1);
+  background: rgba(255, 255, 255, 0.04);
+  cursor: pointer;
+  text-align: left;
+}
+
+.mikrotik-scenario-card:hover:not(:disabled) {
+  border-color: rgba(200, 134, 22, 0.42);
+  background: rgba(200, 134, 22, 0.07);
+}
+
+.mikrotik-scenario-card.active {
+  border-color: rgba(75, 200, 139, 0.42);
+  background: rgba(75, 200, 139, 0.08);
+}
+
+.mikrotik-scenario-card:disabled {
+  cursor: not-allowed;
+  opacity: 0.46;
+}
+
+.mikrotik-scenario-radio {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-2);
+  border-radius: 50%;
+  color: #b5ffd2;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.mikrotik-scenario-card.active .mikrotik-scenario-radio {
+  border-color: rgba(75, 200, 139, 0.55);
+  background: rgba(75, 200, 139, 0.22);
+}
+
+.mikrotik-scenario-card strong {
+  align-self: center;
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.mikrotik-scenario-card small {
+  grid-column: 2;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.38;
+}
+
+.mikrotik-profile-blocked,
+.mikrotik-copy-status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.mikrotik-profile-blocked {
+  color: #ffe1a8;
+  border-color: rgba(242, 170, 43, 0.24);
+  background: rgba(242, 170, 43, 0.08);
+}
+
+.mikrotik-field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.mikrotik-field-grid label {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.mikrotik-field-grid label > span {
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 760;
+}
+
+.mikrotik-field-grid input,
+.mikrotik-field-grid .select-input {
+  width: 100%;
+  min-height: 40px;
+  padding: 0 11px;
+  border: 1px solid var(--border-1);
+  border-radius: 12px;
+  outline: 0;
+  color: var(--text-1);
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.mikrotik-field-grid input:focus,
+.mikrotik-field-grid .select-input:focus {
+  border-color: rgba(200, 134, 22, 0.58);
+}
+
+.mikrotik-field-grid input[readonly] {
+  color: var(--text-2);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.mikrotik-confirm-row {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.mikrotik-confirm-row input {
+  width: 16px;
+  height: 16px;
+  accent-color: #48c987;
+}
+
+.mikrotik-validation-list {
+  margin-top: 12px;
+  display: grid;
+  gap: 6px;
+}
+
+.mikrotik-validation-list > div {
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border: 1px solid rgba(231, 86, 74, 0.24);
+  border-radius: 10px;
+  color: #ffd1cc;
+  background: rgba(231, 86, 74, 0.07);
+  font-size: 11px;
+}
+
+.mikrotik-command-stack {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.mikrotik-command-stack .mikrotik-code-panel:last-child {
+  grid-column: auto;
+}
+
+.mikrotik-code-panel.is-locked {
+  border-color: rgba(242, 170, 43, 0.2);
+}
+
+.mikrotik-code-panel button:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
+@media (max-width: 1180px) {
+
+  .ops-status-card,
+  .ops-active-modules-card,
+  .ops-update-card,
+  .ops-events-card {
+    height: auto !important;
+    min-height: 0 !important;
+  }
+
+  .mikrotik-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .mikrotik-assistant-grid,
+  .mikrotik-command-stack {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 760px) {
+  .ops-status-card .ops-attention-list,
+  .ops-active-modules-card .ops-module-list,
+  .sources-card-grid {
+    grid-template-columns: 1fr !important;
+  }
+
+  .mikrotik-code-panel {
+    padding: 14px;
+  }
+
+  .mikrotik-copy-button {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .mikrotik-scenario-grid,
+  .mikrotik-facts-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .mikrotik-code-title {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .mikrotik-page,
+  .mikrotik-assistant-grid,
+  .mikrotik-command-stack,
+  .mikrotik-preflight-panel,
+  .mikrotik-result-panel {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .mikrotik-assistant-head .panel-title,
+  .mikrotik-preflight-panel .panel-title {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .mikrotik-assistant-head .panel-title .pill {
+    align-self: flex-start;
+  }
+
+  .mikrotik-field-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .mikrotik-preflight-input {
+    min-width: 0;
+    min-height: 220px;
+  }
+
+  .mikrotik-manual-copy-modal {
+    max-height: 90vh;
+    padding: 16px;
+  }
+
+  .mikrotik-manual-copy-text {
+    min-height: 52vh;
+    padding: 12px;
+    font-size: 11px;
+  }
+}

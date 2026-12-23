@@ -21,6 +21,8 @@ import zipfile
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from bisect import bisect_right
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
@@ -30,7 +32,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx2 as httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 from app import dns_resolver
 from app.maintenance import ACTIVE_STATUSES, MaintenanceBusy, mutation_lease, read_state
@@ -276,6 +278,37 @@ ROUTE_PROBE_LOCK = threading.Lock()
 ROUTE_PROBE_LAST_AT = 0.0
 RUNNING_JOB_IDS: set[str] = set()
 ROUTE_JOB_ID: ContextVar[str | None] = ContextVar("route_job_id", default=None)
+
+
+@dataclass
+class RoutePreview:
+    revisions: dict[str, str]
+    publication: str
+    origins: RouteOrigins
+    routes: dict[str, list[str]] = field(default_factory=dict)
+    meta: dict[str, Any] = field(default_factory=dict)
+    modules: dict[str, Any] | None = None
+    dns: dict[str, Any] | None = None
+    downloads: dict[str, tuple[bytes, dict[str, Any]]] = field(default_factory=dict)
+    key: str = field(default_factory=lambda: secrets.token_hex(16))
+    deadline: float = 0
+
+
+# One bounded, single-use plan per backend process. Never accept routes from the browser.
+PREVIEW_TTL = 300
+PREVIEW_LOCK = threading.Lock()
+COLLECTING_PREVIEW: ContextVar[RoutePreview | None] = ContextVar("collecting_preview", default=None)
+prepared_preview: RoutePreview | None = None
+CANDIDATE_LOCK = threading.RLock()
+
+
+@contextmanager
+def isolated_collection(plan: RoutePreview | None = None) -> Iterator[None]:
+    token = COLLECTING_PREVIEW.set(plan or RoutePreview({}, "", RouteOrigins()))
+    try:
+        yield
+    finally:
+        COLLECTING_PREVIEW.reset(token)
 AUTH_FAILURES: dict[str, dict[str, float | int]] = {}
 AUTH_SESSIONS: dict[str, dict[str, Any]] = {}
 MAINTENANCE_DIR = Path(os.environ["MAINTENANCE_DIR"]) if os.getenv("MAINTENANCE_DIR") else None
@@ -598,7 +631,7 @@ def read_product_version() -> str:
     except Exception:
         pass
 
-    return "0.96b"
+    return "0.97b"
 
 
 def product_version_weight(value: str) -> tuple[int, int, int, int]:
@@ -1844,7 +1877,11 @@ def _fetch_remote(
                     # A successful HTTP transfer is not proof of a usable feed.
                     parsed = parse(text_value)
                     if use_cache and save_cache:
-                        write_remote_fetch_cache(requested_url, body, metadata)
+                        plan = COLLECTING_PREVIEW.get()
+                        if plan is None:
+                            write_remote_fetch_cache(requested_url, body, metadata)
+                        elif plan.publication and sum(len(item[0]) for item in plan.downloads.values()) + len(body) <= 16 * 1024**2:
+                            plan.downloads[requested_url] = (body, metadata)
                     return parsed, metadata
 
         raise RuntimeError("remote fetch did not return a response")
@@ -2170,19 +2207,27 @@ def diff_prefixes_vs_current(prefixes: list[str]) -> dict[str, Any]:
     }
 
 
-def additive_diff_prefixes_vs_current(prefixes: list[str]) -> dict[str, Any]:
-    current_set = set(read_lines(ADVERTISED_FILE))
-    target_set = set(prefixes)
-    would_add = sort_prefixes(target_set - current_set)
+def coverage_index(prefixes):
+    merged = list(ipaddress.collapse_addresses(ipaddress.IPv4Network(item) for item in prefixes))
+    return [int(item.network_address) for item in merged], merged
 
-    return {
-        "add_count": len(would_add),
-        "delete_count": 0,
-        "unchanged_count": len(target_set & current_set),
-        "add_first_50": would_add[:50],
-        "delete_first_50": [],
-        "mode": "additive",
-    }
+
+def network_coverage(network, index) -> str:
+    starts, merged = index
+    pos = bisect_right(starts, int(network.broadcast_address)) - 1
+    if pos < 0 or merged[pos].broadcast_address < network.network_address:
+        return "outside"
+    return "covered" if network.subnet_of(merged[pos]) else "partial"
+
+
+def source_coverage(prefixes: list[str]) -> dict[str, Any]:
+    current = set(read_lines(ADVERTISED_FILE))
+    index = coverage_index(current)
+    counts = {"exact": 0, "covered": 0, "partial": 0, "outside": 0}
+    for prefix in prefixes:
+        status = "exact" if prefix in current else network_coverage(ipaddress.IPv4Network(prefix), index)
+        counts[status] += 1
+    return counts
 
 
 def preview_source_by_name(source_name: str, allow_large: bool = False) -> dict[str, Any]:
@@ -2222,7 +2267,7 @@ def preview_source_by_name(source_name: str, allow_large: bool = False) -> dict[
     return {
         "ok": stat.get("error") is None,
         "mode": "source_preview",
-        "preview_relation": "additive",
+        "preview_relation": "coverage",
         "would_apply": False,
         "source": {
             "name": source_name,
@@ -2242,7 +2287,7 @@ def preview_source_by_name(source_name: str, allow_large: bool = False) -> dict[
             "first_20": prefixes[:20],
             "last_20": prefixes[-20:],
         },
-        "diff_vs_current_advertised": additive_diff_prefixes_vs_current(prefixes),
+        "coverage": source_coverage(prefixes) if not stat.get("error") else None,
         "safety": safety,
         "time": now_iso(),
     }
@@ -2932,6 +2977,7 @@ def _apply_prefixes_locked(
     force_reannounce: bool = False,
     route_communities: dict[str, list[str]] | None = None,
     allow_while_paused: bool = False,
+    preview: RoutePreview | None = None,
 ) -> dict[str, Any]:
     if publication_is_paused() and not allow_while_paused:
         raise PublicationPaused("Публикация маршрутов приостановлена. Возобновите её явно.")
@@ -2941,6 +2987,10 @@ def _apply_prefixes_locked(
     target = set(prefixes)
     file_current = set(read_lines(ADVERTISED_FILE))
     actual_current = gobgp_current_prefixes()
+    if preview is not None:
+        verify_preview(preview)
+        if actual_current != file_current:
+            raise RoutePolicyReviewRequired("stale_preview")
     current = actual_current
     previous_route_communities = read_route_attributes()
     normalized_route_communities = normalize_route_communities(target, route_communities)
@@ -3032,9 +3082,10 @@ def apply_prefixes(
     prefixes: list[str],
     force_reannounce: bool = False,
     route_communities: dict[str, list[str]] | None = None,
+    preview: RoutePreview | None = None,
 ) -> dict[str, Any]:
     with ROUTE_MUTATION_LOCK:
-        return _apply_prefixes_locked(prefixes, force_reannounce, route_communities)
+        return _apply_prefixes_locked(prefixes, force_reannounce, route_communities, preview=preview)
 
 
 def apply_last_good(
@@ -3338,6 +3389,8 @@ def create_job(kind: str, key: str, title: str, payload: dict[str, Any] | None =
             None,
         )
         if existing:
+            if kind == "route_update" and (payload or {}).get("confirmed_preview"):
+                raise HTTPException(status_code=409, detail="Уже запущено другое применение. Дождитесь результата и повторите предпросмотр.")
             if kind == "route_exclusions_apply":
                 raise HTTPException(status_code=409, detail="Применение исключений уже выполняется.")
             return public_job_record(existing), True
@@ -4617,6 +4670,7 @@ def collect_route_policy_candidate(exclusions: list[str]) -> tuple[dict[str, lis
     return routes, {"exclusions": stats, "source": source_meta, "service": service_meta}
 
 
+@isolated_collection()
 def preview_route_exclusions(exclusions: list[str]) -> dict[str, Any]:
     with ROUTE_MUTATION_LOCK:
         state = read_route_exclusions_state()
@@ -4786,19 +4840,37 @@ def record_route_job_stage(stage: str) -> None:
             LOGGER.warning("Unable to record route job stage")
 
 
-@service_dns_collection()
-@capture_route_origins
-def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", allow_large: bool = False) -> dict[str, Any]:
-    if publication_is_paused():
-        raise PublicationPaused("Публикация маршрутов приостановлена. Возобновите её явно.")
-    exclusion_state = read_route_exclusions_state()
-    if exclusion_state["pending"] is not None:
-        raise RoutePolicyReviewRequired("exclusions_incomplete")
-    started = time.time()
+def publication_fingerprint() -> str:
+    digest = hashlib.sha256()
+    for path in (ADVERTISED_FILE, ADVERTISED_ROUTE_ATTRIBUTES_FILE, LAST_GOOD_SNAPSHOT_FILE):
+        try:
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+        except FileNotFoundError:
+            digest.update(b"missing")
+    return digest.hexdigest()
 
+
+def verify_preview(plan: RoutePreview) -> None:
+    if (time.monotonic() >= plan.deadline or plan.publication != publication_fingerprint()
+            or len(plan.revisions) != 5 or plan.revisions != route_setting_revisions()):
+        raise RoutePolicyReviewRequired("stale_preview")
+
+
+def take_preview(key: str) -> RoutePreview:
+    global prepared_preview
+    with PREVIEW_LOCK:
+        plan = prepared_preview
+        if plan is None or plan.key != key:
+            raise RoutePolicyReviewRequired("stale_preview")
+        prepared_preview = None
+    verify_preview(plan)
+    return plan
+
+
+def collect_publication_plan(exclusion_state):
     record_route_job_stage("Сбор основных списков маршрутов")
     prefixes, meta = collect_static_prefixes()
-
+    base = prefixes
     record_route_job_stage("Сбор маршрутов модулей")
     service_prefixes, service_meta = collect_service_prefixes_for_update()
     collection_health = validate_route_collection_health(meta, service_meta)
@@ -4824,6 +4896,47 @@ def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", 
         "final_count": community_plan.get("final_count"),
         "profiles": community_plan.get("profiles", []),
     }
+    return route_communities, meta, base
+
+
+def commit_preview_caches(plan: RoutePreview) -> None:
+    # Preserve the original fetch time and never overwrite a more recent background fetch.
+    with REMOTE_FETCH_CACHE_LOCK:
+        for url, (body, metadata) in plan.downloads.items():
+            previous = read_json(remote_fetch_cache_paths(url)[1], {})
+            if not isinstance(previous, dict) or (parse_iso_ts(previous.get("fetched_at")) or 0) <= parse_iso_ts(metadata["fetched_at"]):
+                write_remote_fetch_cache(url, body, metadata)
+    if plan.dns is not None:
+        with SERVICE_DNS_CACHE_LOCK:
+            cache = read_service_dns_cache()
+            for domain, value in plan.dns["domains"].items():
+                saved = cache["domains"].get(domain, {})
+                if (parse_iso_ts(value.get("last_resolve_at")) or 0) > (parse_iso_ts(saved.get("last_resolve_at")) or 0):
+                    cache["domains"][domain] = value
+            write_service_dns_cache(cache)
+    if plan.modules is not None:
+        save_module_result(plan.modules)
+
+
+@service_dns_collection()
+@capture_route_origins
+def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", allow_large: bool = False,
+                       preview_id: str | None = None) -> dict[str, Any]:
+    if publication_is_paused():
+        raise PublicationPaused("Публикация маршрутов приостановлена. Возобновите её явно.")
+    exclusion_state = read_route_exclusions_state()
+    if exclusion_state["pending"] is not None:
+        raise RoutePolicyReviewRequired("exclusions_incomplete")
+    started = time.time()
+    plan = take_preview(preview_id) if preview_id is not None else None
+    if plan is None:
+        route_communities, meta, _ = collect_publication_plan(exclusion_state)
+    else:
+        record_route_job_stage("Проверка подтверждённого расчёта")
+        route_communities, meta = plan.routes, plan.meta
+        for owner in plan.origins.owners.values():
+            record_origin(owner["kind"], owner["id"], owner["title"], owner["networks"])
+    prefixes = sort_prefixes(route_communities)
 
     if len(prefixes) < MIN_PREFIXES_TO_APPLY:
         raise RuntimeError(
@@ -4854,11 +4967,18 @@ def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", 
         prefixes,
         force_reannounce=force_reannounce,
         route_communities=route_communities,
+        preview=plan,
     )
     write_last_good_snapshot(
         prefixes,
         route_communities,
     )
+    if plan is not None:
+        try:
+            commit_preview_caches(plan)
+        except OSError as exc:
+            log_exception("routes published; failed to persist preview caches", exc)
+            meta["cache_write_failed"] = True
 
     result = {
         "ok": True,
@@ -4877,11 +4997,15 @@ def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", 
     return result
 
 
-def update_now(force_reannounce: bool = False, trigger: str = "manual", allow_large: bool = False) -> dict[str, Any]:
+def update_now(force_reannounce: bool = False, trigger: str = "manual", allow_large: bool = False,
+               preview_id: str | None = None) -> dict[str, Any]:
     with ROUTE_MUTATION_LOCK:
         revisions = route_setting_revisions()
         try:
-            result = _update_now_locked(force_reannounce, trigger, allow_large)
+            if preview_id is None:
+                result = _update_now_locked(force_reannounce, trigger, allow_large)
+            else:
+                result = _update_now_locked(force_reannounce, trigger, allow_large, preview_id)
         except Exception as exc:
             append_update_history({
                 "ok": False, "mode": f"{trigger}_update_failed",
@@ -4909,10 +5033,6 @@ def scheduled_route_update(interval_seconds: int | None = None) -> dict[str, Any
             if not gobgp_ready():
                 raise RuntimeError("GoBGP is not ready")
             ROUTE_SCHEDULE.begin()
-        try:
-            refresh_service_candidates_if_due()
-        except Exception:
-            pass
         try:
             refresh_auto_service_sources()
         except Exception:
@@ -5108,6 +5228,7 @@ async def startup() -> None:
     spawn_background_task(restore_then_schedule())
     spawn_background_task(gobgp_recovery_loop())
     spawn_background_task(automatic_backup_loop())
+    spawn_background_task(candidate_discovery_loop())
 
 
 @app.get("/health")
@@ -5950,21 +6071,29 @@ async def update(request: Request, _: str = Depends(require_auth)) -> JSONRespon
 @app.post("/api/update/job")
 async def update_job(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
     allow_large = False
+    preview_id = None
 
     try:
         payload = await request.json()
         if isinstance(payload, dict):
             allow_large = bool(payload.get("allow_large", False))
-    except Exception:
-        allow_large = False
+            if "preview_id" in payload:
+                preview_id = payload["preview_id"]
+                if not isinstance(preview_id, str) or not re.fullmatch(r"[a-f0-9]{32}", preview_id):
+                    raise HTTPException(status_code=400, detail="Некорректный расчёт. Повторите предпросмотр.")
+        else:
+            raise HTTPException(status_code=400, detail="Неверный формат запроса.")
+    except (ValueError, UnicodeError):
+        if await request.body():
+            raise HTTPException(status_code=400, detail="Не удалось прочитать параметры применения.")
 
     return JSONResponse(
         start_background_job(
             kind="route_update",
             key="route_update:manual",
             title="Применение маршрутов",
-            target=lambda: update_now(False, "manual", allow_large),
-            payload={"allow_large": allow_large},
+            target=lambda: update_now(False, "manual", allow_large, preview_id),
+            payload={"allow_large": allow_large, "confirmed_preview": preview_id is not None},
         )
     )
 
@@ -6153,642 +6282,27 @@ def gobgp_rib(_: str = Depends(require_auth)) -> str:
     return gobgp_text(["gobgp", "global", "rib", "-a", "ipv4"])
 
 
-def backend_index_html() -> str:
-    return """
-<!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>The333 Backend</title>
-  <style>
-    :root {
-      --bg: #090909;
-      --panel: #202020;
-      --panel-2: #2a2a2a;
-      --text: #f4f4f5;
-      --muted: #9ca3af;
-      --border: rgba(255,255,255,.11);
-      --accent: #c88616;
-      --ok: #3ddc84;
-      --warn: #f2aa2b;
-      --bad: #ff6b6b;
-      --blue: #7ec7ff;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      color: var(--text);
-      background:
-        radial-gradient(circle at 78% 0%, rgba(200,134,22,.11), transparent 32%),
-        linear-gradient(135deg, #0b0b0c, #151515 58%, #080808);
-      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      letter-spacing: 0;
-    }
-    button, a { font: inherit; }
-    .page {
-      width: min(1480px, calc(100% - 32px));
-      margin: 0 auto;
-      padding: 28px 0 34px;
-    }
-    .top {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 18px;
-      align-items: start;
-      margin-bottom: 18px;
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      color: var(--text);
-      font-size: 26px;
-      font-weight: 900;
-      line-height: 1;
-    }
-    .satellite {
-      color: var(--accent);
-      font-size: 26px;
-      line-height: 1;
-    }
-    .brand small {
-      color: var(--muted);
-      font-size: 16px;
-      font-weight: 850;
-    }
-    h1 {
-      margin: 20px 0 8px;
-      font-size: 44px;
-      line-height: 1.02;
-    }
-    .lead {
-      max-width: 760px;
-      margin: 0;
-      color: var(--muted);
-      font-size: 14px;
-      line-height: 1.55;
-    }
-    .links {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: flex-end;
-      gap: 8px;
-    }
-    .button {
-      min-height: 38px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      padding: 0 13px;
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      color: var(--text);
-      background: rgba(255,255,255,.065);
-      text-decoration: none;
-      cursor: pointer;
-      font-size: 12px;
-      font-weight: 820;
-      transition: border-color .16s ease, background .16s ease, transform .16s ease;
-    }
-    .button:hover {
-      border-color: rgba(200,134,22,.42);
-      background: rgba(200,134,22,.13);
-      transform: translateY(-1px);
-    }
-    .grid {
-      display: grid;
-      gap: 14px;
-    }
-    .summary {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      margin: 18px 0;
-    }
-    .ops-strip {
-      display: grid;
-      grid-template-columns: repeat(6, minmax(0, 1fr));
-      gap: 8px;
-      margin: 18px 0;
-    }
-    .ops-cell {
-      min-width: 0;
-      padding: 11px 12px;
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      background: rgba(255,255,255,.045);
-    }
-    .ops-cell span,
-    .ops-cell strong {
-      display: block;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .ops-cell span {
-      color: var(--muted);
-      font-size: 10.5px;
-      font-weight: 850;
-    }
-    .ops-cell strong {
-      margin-top: 5px;
-      color: var(--text);
-      font-size: 13px;
-      font-weight: 900;
-      font-variant-numeric: tabular-nums;
-    }
-    .main-grid {
-      grid-template-columns: minmax(0, 1fr) minmax(0, .9fr);
-      align-items: start;
-      margin-top: 14px;
-    }
-    .diagnostics-card {
-      margin-bottom: 14px;
-    }
-    .endpoint-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-      gap: 8px;
-    }
-    .endpoint-link {
-      min-width: 0;
-      display: grid;
-      gap: 5px;
-      padding: 12px;
-      border: 1px solid var(--border);
-      border-radius: 15px;
-      color: var(--text);
-      background: rgba(255,255,255,.045);
-      text-decoration: none;
-    }
-    .endpoint-link:hover {
-      border-color: rgba(200,134,22,.42);
-      background: rgba(200,134,22,.11);
-    }
-    .endpoint-link strong,
-    .endpoint-link span {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .endpoint-link strong { font-size: 12px; }
-    .endpoint-link span { color: var(--muted); font-size: 11px; }
-    .card {
-      min-width: 0;
-      border: 1px solid var(--border);
-      border-radius: 22px;
-      background: linear-gradient(135deg, rgba(44,44,44,.94), rgba(24,24,25,.96));
-      box-shadow: 0 18px 42px rgba(0,0,0,.23);
-      padding: 18px;
-    }
-    .card.compact {
-      padding: 16px;
-    }
-    .card h2 {
-      margin: 0;
-      color: var(--text);
-      font-size: 18px;
-      line-height: 1.2;
-    }
-    .card-title {
-      display: flex;
-      align-items: start;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 14px;
-    }
-    .metric span,
-    .kv span {
-      display: block;
-      color: var(--muted);
-      font-size: 11px;
-      font-weight: 850;
-      line-height: 1.2;
-    }
-    .metric strong {
-      display: block;
-      margin-top: 10px;
-      overflow: hidden;
-      color: var(--text);
-      font-size: 30px;
-      line-height: 1;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-variant-numeric: tabular-nums;
-    }
-    .metric small {
-      display: block;
-      margin-top: 12px;
-      color: var(--muted);
-      font-size: 11px;
-      line-height: 1.35;
-    }
-    .pill {
-      min-height: 28px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      padding: 0 10px;
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      color: var(--muted);
-      background: rgba(255,255,255,.055);
-      font-size: 12px;
-      font-weight: 840;
-      white-space: nowrap;
-    }
-    .ok { color: var(--ok) !important; }
-    .warn { color: var(--warn) !important; }
-    .bad { color: var(--bad) !important; }
-    .blue { color: var(--blue) !important; }
-    .pill.ok { border-color: rgba(61,220,132,.26); background: rgba(61,220,132,.09); }
-    .pill.warn { border-color: rgba(242,170,43,.28); background: rgba(242,170,43,.10); }
-    .pill.bad { border-color: rgba(255,107,107,.28); background: rgba(255,107,107,.10); }
-    .kv-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 8px;
-    }
-    .kv {
-      min-width: 0;
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 11px 12px;
-      border: 1px solid var(--border);
-      border-radius: 15px;
-      background: rgba(255,255,255,.04);
-    }
-    .kv strong {
-      min-width: 0;
-      overflow: hidden;
-      color: var(--text);
-      font-size: 13px;
-      text-align: right;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-variant-numeric: tabular-nums;
-    }
-    .list {
-      display: grid;
-      gap: 8px;
-      max-height: 360px;
-      overflow-y: auto;
-      padding-right: 7px;
-      scrollbar-color: rgba(200,134,22,.46) rgba(255,255,255,.08);
-      scrollbar-width: thin;
-    }
-    .row {
-      min-width: 0;
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 12px;
-      align-items: center;
-      padding: 11px 12px;
-      border: 1px solid var(--border);
-      border-radius: 15px;
-      background: rgba(255,255,255,.04);
-    }
-    .row strong,
-    .row span {
-      display: block;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .row strong { font-size: 13px; }
-    .row span { margin-top: 3px; color: var(--muted); font-size: 11px; }
-    pre {
-      max-height: 420px;
-      overflow: auto;
-      margin: 0;
-      padding: 14px;
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      color: #d9f1ff;
-      background: rgba(0,0,0,.22);
-      font: 12px/1.45 "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
-      white-space: pre-wrap;
-      scrollbar-color: rgba(200,134,22,.46) rgba(255,255,255,.08);
-      scrollbar-width: thin;
-    }
-    .raw-grid {
-      display: grid;
-      grid-template-columns: 1fr;
-      gap: 14px;
-      align-content: start;
-    }
-    .raw-card pre {
-      max-height: 300px;
-    }
-    .safe-actions {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 8px;
-    }
-    .safe-actions .button {
-      width: 100%;
-      min-height: 44px;
-      text-align: center;
-    }
-    .status {
-      margin-top: 12px;
-      color: var(--muted);
-      font-size: 12px;
-      min-height: 18px;
-    }
-    .footer {
-      margin-top: 18px;
-      color: var(--muted);
-      font-size: 12px;
-      line-height: 1.45;
-    }
-    @media (max-width: 980px) {
-      .top, .main-grid { grid-template-columns: 1fr; }
-      .links { justify-content: flex-start; }
-      .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .ops-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-      .safe-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    }
-    @media (max-width: 620px) {
-      .page { width: min(100% - 24px, 1480px); padding-top: 18px; }
-      .summary, .kv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .endpoint-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .ops-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .card { border-radius: 18px; padding: 15px; }
-      .metric strong { font-size: 26px; }
-      h1 { font-size: 36px; }
-    }
-    @media (max-width: 430px) {
-      .summary,
-      .kv-grid,
-      .endpoint-grid,
-      .ops-strip,
-      .safe-actions {
-        grid-template-columns: 1fr;
-      }
-      h1 { font-size: 32px; }
-    }
-  </style>
-</head>
-<body>
-  <main class="page">
-    <section class="top">
-      <div>
-        <div class="brand"><span class="satellite">🛰</span><span>The333</span><small>· Backend</small></div>
-        <h1>Backend API</h1>
-        <p class="lead">Техническая поверхность backend-сервиса: readiness, GoBGP API, файлы данных, ресурсы, фоновые задачи и быстрые ссылки на JSON endpoints. Основная пользовательская работа остаётся в портале.</p>
-      </div>
-      <nav class="links">
-        <a class="button" id="portalLink" href="/">Открыть портал</a>
-        <a class="button" href="/ready" target="_blank">/ready</a>
-        <a class="button" href="/api/diagnostics" target="_blank">/api/diagnostics</a>
-        <a class="button" href="/api/services" target="_blank">/api/services</a>
-        <a class="button" href="/api/jobs" target="_blank">/api/jobs</a>
-      </nav>
-    </section>
-
-    <section class="grid summary">
-      <div class="card metric"><span>Backend</span><strong id="readyState">...</strong><small id="readyNote">readiness check</small></div>
-      <div class="card metric"><span>GoBGP</span><strong id="gobgpState">...</strong><small>gRPC API</small></div>
-      <div class="card metric"><span>Опубликовано</span><strong id="advertisedCount">...</strong><small>advertised prefixes</small></div>
-      <div class="card metric"><span>RIB</span><strong id="ribCount">...</strong><small>global rib count</small></div>
-    </section>
-
-    <section class="ops-strip" aria-label="Системная информация backend">
-      <div class="ops-cell"><span>ASN</span><strong id="stripAsn">...</strong></div>
-      <div class="ops-cell"><span>Community</span><strong id="stripCommunity">...</strong></div>
-      <div class="ops-cell"><span>Автообновление маршрутов</span><strong id="stripAutoUpdate">...</strong></div>
-      <div class="ops-cell"><span>Модули</span><strong id="stripServices">...</strong></div>
-      <div class="ops-cell"><span>CPU / RAM</span><strong id="stripCpuRam">...</strong></div>
-      <div class="ops-cell"><span>Disk</span><strong id="stripDisk">...</strong></div>
-    </section>
-
-    <section class="card compact diagnostics-card">
-      <div class="card-title"><h2>Диагностические ручки</h2><span class="pill">8 read-only</span></div>
-      <div class="endpoint-grid">
-        <a class="endpoint-link" href="/status/full" target="_blank"><strong>/status/full</strong><span>полный статус update pipeline</span></a>
-        <a class="endpoint-link" href="/api/diagnostics" target="_blank"><strong>/api/diagnostics</strong><span>файлы, env, GoBGP output</span></a>
-        <a class="endpoint-link" href="/api/server-resources" target="_blank"><strong>/api/server-resources</strong><span>CPU, RAM, Disk</span></a>
-        <a class="endpoint-link" href="/api/update-history" target="_blank"><strong>/api/update-history</strong><span>история обновлений</span></a>
-        <a class="endpoint-link" href="/gobgp/neighbor" target="_blank"><strong>/gobgp/neighbor</strong><span>BGP peer raw output</span></a>
-        <a class="endpoint-link" href="/gobgp/rib" target="_blank"><strong>/gobgp/rib</strong><span>GoBGP global RIB</span></a>
-        <a class="endpoint-link" href="/api/services/source-refresh" target="_blank"><strong>/api/services/source-refresh</strong><span>статус geosite/geoip</span></a>
-        <a class="endpoint-link" href="/api/runtime-settings" target="_blank"><strong>/api/runtime-settings</strong><span>расписания маршрутов и бэкапов</span></a>
-      </div>
-    </section>
-
-    <section class="grid main-grid">
-      <div class="grid">
-        <div class="card compact">
-          <div class="card-title"><h2>Безопасные действия</h2><span class="pill">no apply</span></div>
-          <div class="safe-actions">
-            <button class="button" type="button" onclick="loadBackend()">Обновить</button>
-            <a class="button" href="/preflight/group/main-blocked-routes" target="_blank">Preflight main</a>
-            <a class="button" href="/status/full" target="_blank">Status full</a>
-          </div>
-          <div class="status">Здесь только read-only проверки. Применение маршрутов выполняется в основном портале.</div>
-        </div>
-
-        <div class="card">
-          <div class="card-title"><h2>Runtime</h2><span id="runtimePill" class="pill">загрузка</span></div>
-          <div class="kv-grid">
-            <div class="kv"><span>ASN сервиса</span><strong id="localAs">...</strong></div>
-            <div class="kv"><span>Community</span><strong id="community">...</strong></div>
-            <div class="kv"><span>Источников</span><strong id="sourcesCount">...</strong></div>
-            <div class="kv"><span>Модулей</span><strong id="servicesCount">...</strong></div>
-            <div class="kv"><span>CPU / RAM</span><strong id="cpuRam">...</strong></div>
-            <div class="kv"><span>Disk</span><strong id="diskUsage">...</strong></div>
-            <div class="kv"><span>Uptime Portal</span><strong id="portalUptime">...</strong></div>
-            <div class="kv"><span>Uptime Backend</span><strong id="backendUptime">...</strong></div>
-            <div class="kv"><span>Uptime GoBGP</span><strong id="gobgpUptime">...</strong></div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-title"><h2>Фоновые задачи</h2><span id="jobsPill" class="pill">...</span></div>
-          <div id="jobsList" class="list"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-title"><h2>Файлы данных</h2><span class="pill">read-only</span></div>
-          <div id="filesList" class="list"></div>
-        </div>
-      </div>
-
-      <div class="raw-grid">
-        <div class="card raw-card">
-          <div class="card-title"><h2>Сырой ready</h2><button class="button" type="button" onclick="copyBlock('rawReady')">Копировать</button></div>
-          <pre id="rawReady">Загрузка...</pre>
-        </div>
-
-        <div class="card raw-card">
-          <div class="card-title"><h2>Сырой diagnostics</h2><button class="button" type="button" onclick="copyBlock('rawDiagnostics')">Копировать</button></div>
-          <pre id="rawDiagnostics">Загрузка...</pre>
-        </div>
-        <div id="statusLine" class="status"></div>
-      </div>
-    </section>
-
-    <div class="footer">Прямой backend URL нужен для технической диагностики. Для настройки источников, модулей, маршрутов и community используй основной портал.</div>
-  </main>
-
-  <script>
-    document.getElementById("portalLink").href = `${window.location.protocol}//${window.location.hostname}:8090/`;
-    const text = (value, fallback = "—") => value === undefined || value === null || value === "" ? fallback : String(value);
-    const fmt = (value) => typeof value === "number" ? value.toLocaleString("ru-RU") : text(value);
-    const percent = (value) => typeof value === "number" ? `${value}%` : "—";
-    const duration = (value) => {
-      const seconds = Number(value);
-      if (!Number.isFinite(seconds) || seconds < 0) return "—";
-      const minutes = Math.floor(seconds / 60);
-      const days = Math.floor(minutes / 1440);
-      const hours = Math.floor((minutes % 1440) / 60);
-      return days > 0 ? `${days} д ${hours} ч` : hours > 0 ? `${hours} ч ${minutes % 60} мин` : `${minutes} мин`;
-    };
-    const cls = (ok) => ok ? "ok" : "bad";
-    function set(id, value, className) {
-      const el = document.getElementById(id);
-      if (!el) return;
-      el.textContent = text(value);
-      if (className) el.className = className;
-    }
-    function makeRow(title, subtitle, pill, tone = "") {
-      const item = document.createElement("div");
-      item.className = "row";
-
-      const textBlock = document.createElement("div");
-      const titleEl = document.createElement("strong");
-      const subtitleEl = document.createElement("span");
-      const pillEl = document.createElement("span");
-
-      titleEl.textContent = text(title);
-      subtitleEl.textContent = text(subtitle);
-      pillEl.textContent = text(pill);
-      pillEl.className = `pill ${tone}`.trim();
-
-      textBlock.append(titleEl, subtitleEl);
-      item.append(textBlock, pillEl);
-      return item;
-    }
-    function renderRows(id, rows) {
-      const target = document.getElementById(id);
-      if (!target) return;
-      target.replaceChildren(...rows);
-    }
-    async function copyBlock(id) {
-      const textValue = document.getElementById(id)?.textContent || "";
-      try {
-        await navigator.clipboard.writeText(textValue);
-        document.getElementById("statusLine").textContent = `Скопировано: ${id}`;
-      } catch {
-        document.getElementById("statusLine").textContent = `Не удалось скопировать: ${id}`;
-      }
-    }
-    async function getJson(path) {
-      const response = await fetch(path, { credentials: "same-origin" });
-      const textValue = await response.text();
-      try {
-        const payload = JSON.parse(textValue);
-        return { ok: response.ok, status: response.status, payload };
-      } catch {
-        return { ok: response.ok, status: response.status, payload: { raw: textValue } };
-      }
-    }
-    async function loadBackend() {
-      const status = document.getElementById("statusLine");
-      status.textContent = "Обновляю данные backend...";
-      try {
-        const [ready, diagnostics, resources, services, jobs] = await Promise.all([
-          getJson("/ready"),
-          getJson("/api/diagnostics"),
-          getJson("/api/server-resources"),
-          getJson("/api/services"),
-          getJson("/api/jobs")
-        ]);
-
-        const readyPayload = ready.payload || {};
-        const diagnosticsPayload = diagnostics.payload || {};
-        const env = diagnosticsPayload.safe_env || {};
-        const resourcesPayload = resources.payload || {};
-        const servicesPayload = services.payload || {};
-        const jobsPayload = jobs.payload || {};
-        const runtimeContainers = resourcesPayload.runtime?.containers || [];
-        const runtimeByKey = Object.fromEntries(runtimeContainers.map((item) => [item.key, item]));
-
-        set("readyState", readyPayload.ready ? "работает" : "ошибка", `metric-value ${cls(readyPayload.ready)}`);
-        set("readyNote", readyPayload.errors?.length ? readyPayload.errors.join("; ") : "ready=true");
-        set("gobgpState", readyPayload.gobgp_ready ? "онлайн" : "офлайн", `metric-value ${cls(readyPayload.gobgp_ready)}`);
-        set("advertisedCount", fmt(readyPayload.advertised_count), "metric-value blue");
-        set("ribCount", fmt(readyPayload.rib_count), `metric-value ${readyPayload.rib_count === readyPayload.advertised_count ? "ok" : "warn"}`);
-        set("runtimePill", readyPayload.ready ? "штатно" : "требует внимания", `pill ${readyPayload.ready ? "ok" : "bad"}`);
-        set("localAs", env.LOCAL_AS);
-        set("community", env.BGP_COMMUNITY);
-        set("sourcesCount", diagnosticsPayload.sources_count);
-        set("servicesCount", `${servicesPayload.cache?.enabled_count ?? 0}/${servicesPayload.catalog?.length ?? "—"}`);
-        set("cpuRam", `${percent(resourcesPayload.cpu?.used_percent)} / ${percent(resourcesPayload.ram?.used_percent)}`);
-        set("diskUsage", percent(resourcesPayload.disk?.used_percent));
-        set("portalUptime", duration(runtimeByKey.portal?.uptime_seconds));
-        set("backendUptime", duration(runtimeByKey.backend?.uptime_seconds));
-        set("gobgpUptime", duration(runtimeByKey.gobgp?.uptime_seconds));
-        set("stripAsn", env.LOCAL_AS);
-        set("stripCommunity", env.BGP_COMMUNITY);
-        set("stripAutoUpdate", env.AUTO_UPDATE ? duration(env.UPDATE_INTERVAL_SECONDS) : "выключено");
-        set("stripServices", `${servicesPayload.cache?.enabled_count ?? 0}/${servicesPayload.catalog?.length ?? "—"}`);
-        set("stripCpuRam", `${percent(resourcesPayload.cpu?.used_percent)} / ${percent(resourcesPayload.ram?.used_percent)}`);
-        set("stripDisk", percent(resourcesPayload.disk?.used_percent));
-
-        document.getElementById("rawReady").textContent = JSON.stringify(readyPayload, null, 2);
-        document.getElementById("rawDiagnostics").textContent = JSON.stringify({
-          ok: diagnosticsPayload.ok,
-          gobgp_ready: diagnosticsPayload.gobgp_ready,
-          gobgp_rib_count: diagnosticsPayload.gobgp_rib_count,
-          sources_count: diagnosticsPayload.sources_count,
-          advertised_routes_summary: diagnosticsPayload.advertised_routes_summary,
-          last_good_routes_summary: diagnosticsPayload.last_good_routes_summary,
-          safe_env: diagnosticsPayload.safe_env,
-          files: diagnosticsPayload.files,
-          time: diagnosticsPayload.time
-        }, null, 2);
-
-        const files = diagnosticsPayload.files || [];
-        renderRows(
-          "filesList",
-          files.length
-            ? files.map((file) => makeRow(file.name || file.path, file.exists ? `${fmt(file.size)} bytes · ${text(file.mtime)}` : text(file.path), file.exists ? "есть" : "нет", file.exists ? "ok" : "bad"))
-            : [makeRow("Файлы не получены", "endpoint /api/diagnostics не вернул список файлов", "нет данных", "warn")]
-        );
-
-        const jobItems = jobsPayload.jobs || [];
-        document.getElementById("jobsPill").textContent = `${jobItems.length} записей`;
-        renderRows(
-          "jobsList",
-          jobItems.length
-            ? jobItems.slice(0, 12).map((job) => makeRow(job.title || job.kind || job.id, `${job.status || "unknown"} · ${job.stage || "—"}`, `${Math.round(Number(job.progress_percent || 0))}%`, job.status === "failed" ? "bad" : job.status === "running" || job.status === "queued" ? "warn" : "ok"))
-            : [makeRow("Нет задач", "Фоновые операции сейчас не выполняются", "ok", "ok")]
-        );
-
-        status.textContent = `Обновлено: ${text(readyPayload.time)}`;
-      } catch (error) {
-        status.textContent = `Ошибка обновления backend dashboard: ${error}`;
-        status.className = "status bad";
-      }
-    }
-    loadBackend();
-    setInterval(loadBackend, 30000);
-  </script>
-</body>
-</html>
-""".replace("The333 Backend", f"{APP_NAME} Backend")
+DIAGNOSTICS_UI = Path(__file__).resolve().parents[1] / "portal" / "dist-diagnostics"
 
 
-@app.get("/", response_class=HTMLResponse)
-async def index(_: str = Depends(require_auth)) -> str:
-    return backend_index_html()
+@app.get("/", response_class=FileResponse)
+async def index(_: str = Depends(require_auth)) -> FileResponse:
+    page = DIAGNOSTICS_UI / "diagnostics.html"
+    if not page.is_file():
+        raise HTTPException(status_code=503, detail="Страница диагностики не собрана. Проверьте сборку Backend.")
+    return FileResponse(page, media_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/diagnostics-ui/assets/{name}", include_in_schema=False)
+async def diagnostics_asset(name: str, _: str = Depends(require_auth)) -> FileResponse:
+    stem, _, ext = name.rpartition(".")
+    if (len(name) > 255 or ext not in {"js", "css", "svg"} or not stem or not stem.isascii()
+            or not all(c.isalnum() or c in "_-" for c in stem)):
+        raise HTTPException(status_code=404)
+    asset = DIAGNOSTICS_UI / "assets" / name
+    if not asset.is_file() or asset.is_symlink():
+        raise HTTPException(status_code=404)
+    return FileResponse(asset, headers={"Cache-Control": "private, no-cache"})
 
 
 def read_host_runtime_status() -> dict[str, Any]:
@@ -7694,7 +7208,7 @@ def normalize_service_id(value: str) -> str:
 
 
 def candidate_service_id(code_or_id: str) -> str:
-    normalized = normalize_service_id(code_or_id)
+    normalized = normalize_service_id(code_or_id.replace("!", "not-"))
     return normalize_service_id(SERVICE_CANDIDATE_ID_OVERRIDES.get(normalized, normalized))
 
 
@@ -7896,7 +7410,7 @@ def candidate_title_from_code(code: str) -> str:
 
 
 def service_candidate_known_id_aliases(service_id: str, code: str) -> set[str]:
-    aliases = {normalize_service_id(service_id), normalize_service_id(code)}
+    aliases = {normalize_service_id(service_id), candidate_service_id(code)}
 
     for key in tuple(aliases):
         aliases.update(SERVICE_CANDIDATE_EXISTING_ID_ALIASES.get(key, set()))
@@ -8015,7 +7529,8 @@ def fetch_v2fly_service_candidate_entries() -> tuple[list[dict[str, Any]], dict[
         payload, tree_provenance = fetch_remote_json(
             V2FLY_DLC_TREE_API_URL,
             timeout_seconds=SERVICE_CANDIDATE_DISCOVERY_TIMEOUT_SECONDS,
-            validate=lambda data: isinstance(data, dict) and isinstance(data.get("tree"), list) and bool(data["tree"]),
+            validate=lambda data: isinstance(data, dict) and not data.get("truncated")
+                                  and isinstance(data.get("tree"), list) and bool(data["tree"]),
         )
         meta["provenance"] = tree_provenance
 
@@ -8084,6 +7599,9 @@ def fetch_v2fly_service_candidate_entries() -> tuple[list[dict[str, Any]], dict[
                     }
                 )
 
+        provenance = meta.get("fallback_provenance") or tree_provenance
+        if not entries or provenance.get("stale") or (entries[0]["source"] == "github-contents-api" and len(payload) >= 1000):
+            raise RuntimeError("candidate directory is incomplete or stale")
         meta["ok"] = True
         meta["items_count"] = len(entries)
         return entries, meta
@@ -8122,7 +7640,10 @@ def read_service_candidates_cache() -> dict[str, Any]:
 
     if not isinstance(cache["candidates"], list):
         cache["candidates"] = []
-
+    # Older caches folded e.g. category-ai-!cn and category-ai-cn into the same id.
+    for item in cache["candidates"]:
+        if item.get("source_kind") == "geosite" and "!" in str(item.get("source_code", "")):
+            item["id"] = candidate_service_id(item["source_code"])
     return cache
 
 
@@ -8215,17 +7736,41 @@ def build_service_candidate_item(
 
 
 def refresh_service_candidates(trigger: str = "manual") -> dict[str, Any]:
+    with CANDIDATE_LOCK:
+        return _refresh_candidates(trigger)
+
+
+def _refresh_candidates(trigger: str) -> dict[str, Any]:
     started = time.time()
+    cache = read_service_candidates_cache()
+    previous = {item["source_code"]: item for item in cache["candidates"]
+                if item.get("source_kind") == "geosite" and item.get("source_code")}
+    local = trigger in {"after_import", "after_remove"}
+    if local:
+        entries = [{"code": code, "source_url": item.get("source_url"), "sha": item.get("sha")}
+                   for code, item in previous.items()]
+    else:
+        entries, source_meta = fetch_v2fly_service_candidate_entries()
+        cache.update(last_attempt=now_iso(), trigger=trigger, sources=[source_meta])
+        if not source_meta.get("ok") or not entries:
+            cache["ok"] = False
+            write_service_candidates_cache(cache)
+            return cache
+
     catalog = read_service_catalog()
     known_ids = {normalize_service_id(str(item.get("id", ""))) for item in catalog if isinstance(item, dict)}
     known_source_codes, known_source_urls = service_catalog_source_fingerprints(catalog)
-    entries, source_meta = fetch_v2fly_service_candidate_entries()
     candidates: list[dict[str, Any]] = []
 
     for entry in entries:
         candidate = build_service_candidate_item(entry, known_ids, known_source_codes, known_source_urls)
         if candidate is None:
             continue
+        old = previous.get(candidate["source_code"])
+        if old is not None:
+            candidate["first_seen"] = old.get("first_seen")
+        elif previous and cache.get("last_refresh") and not local:
+            candidate["first_seen"] = cache["last_attempt"]
         candidates.append(candidate)
 
     removed_catalog = read_removed_service_catalog()
@@ -8285,14 +7830,11 @@ def refresh_service_candidates(trigger: str = "manual") -> dict[str, Any]:
 
     candidates.sort(key=lambda item: (-int(item.get("score", 0)), str(item.get("title", item.get("id", ""))).lower()))
 
-    cache = read_service_candidates_cache()
+    if not local:
+        cache.update(ok=True, last_refresh=cache["last_attempt"])
     cache.update(
         {
-            "ok": bool(source_meta.get("ok", False)),
-            "trigger": trigger,
-            "last_refresh": now_iso(),
             "auto_interval_seconds": SERVICE_CANDIDATE_AUTO_INTERVAL_SECONDS,
-            "sources": [source_meta],
             "candidates": candidates,
             "total_count": len(candidates),
             "importable_count": sum(1 for item in candidates if item.get("importable")),
@@ -8305,20 +7847,37 @@ def refresh_service_candidates(trigger: str = "manual") -> dict[str, Any]:
     return cache
 
 
+def candidate_next_check(cache: dict[str, Any]) -> float | None:
+    if not cache.get("auto", True):
+        return None
+    if cache.get("ok") is False:
+        return (parse_iso_ts(cache.get("last_attempt")) or 0) + 900
+    return (parse_iso_ts(cache.get("last_refresh")) or 0) + max(3600, SERVICE_CANDIDATE_AUTO_INTERVAL_SECONDS)
+
+
+def candidate_summary(cache: dict[str, Any]) -> dict[str, Any]:
+    due = candidate_next_check(cache)
+    return {
+        "last_attempt": cache.get("last_attempt"),
+        "last_refresh": cache.get("last_refresh"),
+        "next_check": datetime.fromtimestamp(due, timezone.utc).isoformat() if due and due > 86400 else None,
+        "new_count": sum(1 for item in cache["candidates"] if item.get("first_seen")
+                         and item.get("first_seen") == cache.get("last_refresh") and item.get("importable")),
+        "has_baseline": any("first_seen" in item for item in cache["candidates"]),
+    }
+
+
 def service_candidates_response(refresh: bool = False) -> dict[str, Any]:
     cache = read_service_candidates_cache()
 
-    if refresh or not cache.get("candidates"):
-        with mutation_lease(MAINTENANCE_DIR):
-            if product_update_job_pending():
-                raise MaintenanceBusy("update is queued")
-            cache = refresh_service_candidates("manual" if refresh else "cold_start")
+    if refresh:
+        cache = guarded_mutation(refresh_service_candidates, "manual")
 
     return {
         "ok": bool(cache.get("ok", True)),
         "auto": bool(cache.get("auto", True)),
-        "auto_interval_seconds": cache.get("auto_interval_seconds", SERVICE_CANDIDATE_AUTO_INTERVAL_SECONDS),
-        "last_refresh": cache.get("last_refresh"),
+        "auto_interval_seconds": SERVICE_CANDIDATE_AUTO_INTERVAL_SECONDS,
+        **candidate_summary(cache),
         "sources": cache.get("sources", []),
         "candidates": cache.get("candidates", []),
         "total_count": cache.get("total_count", len(cache.get("candidates", []))),
@@ -8331,18 +7890,23 @@ def service_candidates_response(refresh: bool = False) -> dict[str, Any]:
 
 
 def refresh_service_candidates_if_due() -> dict[str, Any] | None:
-    cache = read_service_candidates_cache()
+    with CANDIDATE_LOCK:
+        due = candidate_next_check(read_service_candidates_cache())
+        if due is None or time.time() < due:
+            return None
+        return _refresh_candidates("auto")
 
-    if not bool(cache.get("auto", True)):
-        return None
 
-    last_refresh = parse_iso_ts(cache.get("last_refresh"))
-    interval = int(cache.get("auto_interval_seconds") or SERVICE_CANDIDATE_AUTO_INTERVAL_SECONDS)
-
-    if last_refresh is not None and time.time() - last_refresh < max(3600, interval):
-        return None
-
-    return refresh_service_candidates("auto")
+async def candidate_discovery_loop() -> None:
+    # Independent from route publication: a paused peer must not stop discovery.
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await asyncio.to_thread(guarded_mutation, refresh_service_candidates_if_due)
+        except MaintenanceBusy:
+            continue
+        except Exception as exc:
+            log_exception("candidate discovery failed", exc)
 
 
 def import_service_candidates(candidate_ids: list[str], enabled: bool = True) -> dict[str, Any]:
@@ -8354,12 +7918,14 @@ def import_service_candidates(candidate_ids: list[str], enabled: bool = True) ->
     removed_catalog = read_removed_service_catalog()
     removed_services = removed_catalog.setdefault("services", {})
     candidates_payload = service_candidates_response(False)
-    candidates_by_id = {
-        str(item.get("id", "")): item
-        for item in candidates_payload.get("candidates", [])
-        if isinstance(item, dict)
-    }
-
+    candidates_by_id = {}
+    for item in candidates_payload.get("candidates", []):
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("id", ""))
+        if key in candidates_by_id and key in candidate_ids:
+            raise HTTPException(status_code=409, detail="Неоднозначный код сервиса. Обновите список найденных сервисов.")
+        candidates_by_id[key] = item
     imported: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     restored_ids: set[str] = set()
@@ -8624,6 +8190,9 @@ def write_service_state(state: dict[str, Any]) -> None:
 
 def read_service_dns_cache() -> dict[str, Any]:
     with SERVICE_DNS_CACHE_LOCK:
+        plan = COLLECTING_PREVIEW.get()
+        if plan is not None and plan.dns is not None:
+            return plan.dns
         repaired = False
         try:
             cache = read_json(
@@ -8679,7 +8248,9 @@ def read_service_dns_cache() -> dict[str, Any]:
         cache["version"] = 1
         cache["domains"] = sanitized_domains
 
-        if repaired:
+        if plan is not None:
+            plan.dns = cache
+        elif repaired:
             cache["updated_at"] = now_iso()
             write_json_atomic(SERVICE_DNS_CACHE_FILE, cache)
             LOGGER.warning("service DNS cache repaired; invalid entries removed")
@@ -8688,6 +8259,8 @@ def read_service_dns_cache() -> dict[str, Any]:
 
 
 def write_service_dns_cache(cache: dict[str, Any]) -> None:
+    if COLLECTING_PREVIEW.get() is not None:
+        return
     with SERVICE_DNS_CACHE_LOCK:
         cache["version"] = 1
         cache["updated_at"] = now_iso()
@@ -9084,7 +8657,8 @@ def apply_service_dns_lookup(
         within_grace = False
 
         if not is_current and stale_since_ts is not None:
-            within_grace = 0 <= (now_ts - stale_since_ts) <= SERVICE_DNS_CACHE_GRACE_SECONDS
+            # ISO timestamps are rounded to microseconds; time.time() can lag by a fraction of one.
+            within_grace = -1e-6 <= (now_ts - stale_since_ts) <= SERVICE_DNS_CACHE_GRACE_SECONDS
 
         if is_current or within_grace:
             active_ips.add(ip)
@@ -9523,6 +9097,7 @@ def collect_geosite_plain_provider(provider: dict[str, Any]) -> tuple[set[ipaddr
 
 
 @service_dns_collection()
+@isolated_collection()
 def resolve_service_by_id(service_id: str) -> dict[str, Any]:
     catalog = read_service_catalog()
 
@@ -10029,13 +9604,20 @@ def build_service_routes(enabled_only: bool = True) -> dict[str, Any]:
         "time": now_iso(),
     }
 
+    plan = COLLECTING_PREVIEW.get()
+    if plan is None:
+        save_module_result(result)
+    else:
+        plan.modules = result
+    return result
+
+
+def save_module_result(result: dict[str, Any]) -> None:
+    prefixes = result["prefixes"]
     write_json_atomic(SERVICE_CACHE_FILE, result)
     write_prefixes_file(SERVICE_ROUTES_FILE, prefixes)
-
-    if prefixes and not any(item.get("error") for item in service_stats):
+    if prefixes and not any(item.get("error") for item in result["service_stats"]):
         write_prefixes_file(SERVICE_LAST_GOOD_ROUTES_FILE, prefixes)
-
-    return result
 
 
 @app.get("/api/services")
@@ -10054,7 +9636,8 @@ def api_services(_: str = Depends(require_auth)) -> JSONResponse:
             "source_refresh": service_source_refresh_summary(),
             "candidates_summary": {
                 "auto": bool(candidates_cache.get("auto", True)),
-                "last_refresh": candidates_cache.get("last_refresh"),
+                "ok": bool(candidates_cache.get("ok", True)),
+                **candidate_summary(candidates_cache),
                 "total_count": candidates_cache.get("total_count", len(candidates_cache.get("candidates", []))),
                 "importable_count": candidates_cache.get("importable_count"),
                 "existing_count": candidates_cache.get("existing_count"),
@@ -10104,10 +9687,13 @@ async def api_services_candidates_set_auto(request: Request, _: str = Depends(re
     if not isinstance(enabled, bool):
         raise HTTPException(status_code=400, detail="enabled must be boolean")
 
-    cache = read_service_candidates_cache()
-    cache["auto"] = enabled
-    cache["auto_interval_seconds"] = SERVICE_CANDIDATE_AUTO_INTERVAL_SECONDS
-    write_service_candidates_cache(cache)
+    def toggle():
+        with CANDIDATE_LOCK:
+            cache = read_service_candidates_cache()
+            cache["auto"] = enabled
+            cache["auto_interval_seconds"] = SERVICE_CANDIDATE_AUTO_INTERVAL_SECONDS
+            write_service_candidates_cache(cache)
+    await asyncio.to_thread(toggle)
 
     return JSONResponse(
         {
@@ -10317,7 +9903,8 @@ async def api_communities_set_enabled(request: Request, _: str = Depends(require
 @app.post("/api/communities/preview")
 async def api_communities_preview(_: str = Depends(require_auth)) -> JSONResponse:
     try:
-        return JSONResponse(await asyncio.to_thread(build_community_api_response, True))
+        with isolated_collection():
+            return JSONResponse(await asyncio.to_thread(build_community_api_response, True))
     except Exception as e:
         log_exception("community preview failed", e)
         return JSONResponse(
@@ -10488,73 +10075,62 @@ async def api_services_routes(_: str = Depends(require_auth)) -> str:
     return "\n".join(prefixes) + ("\n" if prefixes else "")
 
 
-def network_is_covered_by_any(
-    network: ipaddress.IPv4Network,
-    candidates: list[ipaddress.IPv4Network],
-) -> bool:
-    for candidate in candidates:
-        if network.subnet_of(candidate):
-            return True
-    return False
+def dns_freshness(stats: list[dict[str, Any]]) -> dict[str, int]:
+    domains = [d for service in stats for p in service.get("providers", []) for d in p.get("domain_stats", [])]
+    fresh = {ip for item in domains for ip in item.get("current_ips", [])}
+    retained = {ip for item in domains for ip in item.get("stale_ips", [])} - fresh
+    return {
+        "fresh": len(fresh),
+        "retained": len(retained),
+        "fallback_domains": sum(bool(item.get("stale_ips")) and item.get("resolve_status") != "resolved"
+                                for item in domains),
+        "grace_seconds": SERVICE_DNS_CACHE_GRACE_SECONDS,
+    }
 
 
 @service_dns_collection()
 def build_service_apply_preview() -> dict[str, Any]:
-    base_prefixes, base_meta = collect_static_prefixes()
-    service_result = build_service_routes(enabled_only=True)
+    global prepared_preview
+    exclusions = read_route_exclusions_state()
+    if exclusions["pending"] is not None:
+        raise RoutePolicyReviewRequired("exclusions_incomplete")
+    with origin_collection() as origins:
+        plan = RoutePreview(route_setting_revisions(), publication_fingerprint(), origins)
+        with isolated_collection(plan):
+            plan.routes, plan.meta, base_prefixes = collect_publication_plan(exclusions)
 
+    service_result = plan.modules or {}
     service_prefixes = service_result.get("prefixes", [])
+    base_index = coverage_index(base_prefixes)
+    covered_by_base, not_covered_by_base = [], []
+    for prefix in service_prefixes:
+        covered = network_coverage(ipaddress.IPv4Network(prefix), base_index) == "covered"
+        (covered_by_base if covered else not_covered_by_base).append(prefix)
 
-    if not isinstance(service_prefixes, list):
-        raise RuntimeError("service routes result prefixes must be a list")
-
-    base_networks = [
-        ipaddress.ip_network(item, strict=False)
-        for item in base_prefixes
-    ]
-
-    service_networks = [
-        ipaddress.ip_network(str(item), strict=False)
-        for item in service_prefixes
-    ]
-
-    current_advertised_networks = [
-        ipaddress.ip_network(item, strict=False)
-        for item in read_lines(ADVERTISED_FILE)
-    ]
-
-    covered_by_base: list[str] = []
-    not_covered_by_base: list[str] = []
-
-    for network in sorted(service_networks):
-        if network_is_covered_by_any(network, base_networks):
-            covered_by_base.append(str(network))
-        else:
-            not_covered_by_base.append(str(network))
-
-    merged_networks = set(base_networks) | set(service_networks)
-
-    if AGGREGATE_PREFIXES:
-        final_networks = list(ipaddress.collapse_addresses(sorted(merged_networks)))
-    else:
-        final_networks = sorted(merged_networks)
-
-    final_prefixes = [str(item) for item in final_networks]
+    current_set = set(read_lines(ADVERTISED_FILE))
+    attributes = read_route_attributes()
+    final_prefixes = sort_prefixes(plan.routes)
     final_set = set(final_prefixes)
-    current_set = {str(item) for item in current_advertised_networks}
-
     would_add = sort_prefixes(final_set - current_set)
     would_delete = sort_prefixes(current_set - final_set)
     unchanged = len(final_set & current_set)
+    changed = sum(attributes.get(p, []) != plan.routes[p] for p in final_set & current_set)
+    plan.deadline = time.monotonic() + PREVIEW_TTL
+    verify_preview(plan)
+    with PREVIEW_LOCK:
+        prepared_preview = plan
 
     return {
         "ok": True,
+        "preview_id": plan.key,
+        "expires_in_seconds": PREVIEW_TTL,
+        "dns": dns_freshness(service_result.get("service_stats", [])),
         "mode": "service_apply_preview",
         "would_apply": False,
         "service_routes_enabled": SERVICE_ROUTES_ENABLED,
         "base": {
             "count": len(base_prefixes),
-            "meta": base_meta,
+            "meta": {"source_stats": plan.meta.get("source_stats", [])},
         },
         "services": {
             "enabled_count": service_result.get("enabled_count"),
@@ -10577,7 +10153,8 @@ def build_service_apply_preview() -> dict[str, Any]:
         "diff_vs_current_advertised": {
             "add_count": len(would_add),
             "delete_count": len(would_delete),
-            "unchanged": unchanged,
+            "unchanged": unchanged - changed,
+            "attribute_count": changed,
             "add_first_50": would_add[:50],
             "delete_first_50": would_delete[:50],
         },
@@ -10588,7 +10165,12 @@ def build_service_apply_preview() -> dict[str, Any]:
 @app.get("/api/services/apply-preview")
 async def api_services_apply_preview(_: str = Depends(require_auth)) -> JSONResponse:
     try:
-        return JSONResponse(await asyncio.to_thread(build_service_apply_preview))
+        result = await asyncio.to_thread(guarded_mutation, build_service_apply_preview)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except RoutePolicyReviewRequired as exc:
+        raise HTTPException(status_code=409, detail=exc.public_message)
+    except MaintenanceBusy:
+        raise HTTPException(status_code=409, detail="Идёт обновление проекта. Повторите проверку позже.")
     except Exception as e:
         log_exception("service apply preview failed", e)
         return JSONResponse(

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="The333-BGP">
+  <defs>
+    <linearGradient id="route" x1="0" y1="0" x2="0.85" y2="1">
+      <stop stop-color="#ffe390"/>
+      <stop offset=".55" stop-color="#ffb237"/>
+      <stop offset="1" stop-color="#ff7836"/>
+    </linearGradient>
+  </defs>
+  <circle cx="32" cy="32" r="32" fill="#10151c"/>
+  <path d="M56 16a29 29 0 1 0 0 32" stroke="url(#route)" stroke-width="6" stroke-linecap="round" fill="none"/>
+  <circle cx="57" cy="32" r="7" fill="#4aebc4"/>
+  <path fill="#fff" fill-rule="evenodd" d="M18 13h15c8 0 13 3 13 10 0 4-2 7-5 8 4 1 7 4 7 9 0 7-5 11-14 11H18zm9 7v8h6c3 0 5-1 5-4s-2-4-5-4zm0 15v9h7c4 0 5-2 5-5 0-2-2-4-5-4z"/>
+</svg>

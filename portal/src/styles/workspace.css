@@ -1,0 +1,153 @@
+/* Shared surfaces, regardless of which operator view owns the controls. */
+:where(.console, .sign-in, .modal-backdrop, dialog) :is(input:not([type="checkbox"], [type="radio"]), select, textarea) {
+  border-radius: 6px;
+  background-color: var(--bg-0);
+  border: 1px solid var(--border-2);
+  color: var(--text-1);
+  caret-color: var(--accent);
+}
+input, textarea { accent-color: var(--accent); }
+input::placeholder, textarea::placeholder { color: var(--text-4); opacity: 1; }
+.workspace .route-search-field { border-radius: 6px; background: var(--bg-0); }
+.workspace .route-search-field input:not([type=checkbox]) { background: transparent; border: 0; }
+.workspace .route-search-field:focus-within { border-color: var(--accent); }
+code, pre, .code-snippet { font-family: var(--mono); }
+code { overflow-wrap: anywhere; }
+body .primary-button {
+  background: var(--accent); color: #281803; font-weight: 650;
+  border: 1px solid transparent;
+}
+body .primary-button:not(:disabled):hover { background: var(--accent-2); color: #211709; }
+body :is(.ghost-button, .icon-button, .small-action-button) {
+  color: var(--text-1); background-color: var(--panel-3); border-color: var(--border-2);
+}
+body :is(.primary-button, .ghost-button, .danger-button, .icon-button, .small-action-button,
+    .source-card-button, .service-action-button, .path-diagnostics-button) {
+  border-radius: 6px;
+  box-shadow: none;
+  transition: color .16s, background-color .16s, border-color .16s;
+}
+body :is(.primary-button, .ghost-button, .danger-button, .icon-button):hover {
+  transform: none;
+}
+body :is(.primary-button, .ghost-button, .danger-button):disabled { opacity: .56; }
+body .danger-button { color: var(--bad); border: 1px solid #fc777747; }
+body :is(.pill, .action-status-box, .service-job-row, .preflight-mini-grid > div, .source-card-value,
+    .history-entry, .ops-status-count, .ops-attention-row, .ops-module-row, .candidate-row,
+    .key-value-grid > div, .route-set-card, .community-profile-chip,
+    .mikrotik-scenario-card, .mikrotik-risk-warning, .mikrotik-confirm-row, .mikrotik-code-panel,
+    .path-diagnostics, .updates-version-row, .backup-panel, .code-snippet, pre) {
+  border-radius: 6px;
+}
+body :is(.pill, .ops-status-count) { font-weight: 550; font-size: 12px; }
+body :is(.panel-title h2, .metric-label, .ops-attention-main strong, .ops-module-row strong, .list-main strong,
+    .service-job-main strong, .history-entry-title strong, .source-card-title-row strong) { font-weight: 600; }
+body .panel-title { gap: 12px; }
+body .panel-title h2 { font-size: 17px; line-height: 1.3; }
+body .panel-subtitle { color: var(--text-3); font-size: 13px; line-height: 1.5; }
+body :is(.metric-card, .panel-card, .service-card, .source-card,
+    .mikrotik-code-panel, .product-update-dialog, [role=dialog], .password-recovery-modal) {
+  background-color: var(--panel-1); border-radius: 8px; border-color: var(--border-1);
+  box-shadow: none;
+}
+body .modal-backdrop, dialog::backdrop { background: #06080bba; backdrop-filter: blur(4px); }
+body :is([role=dialog], .product-update-dialog, .password-recovery-modal, .backup-modal, .time-settings-modal) {
+  background: var(--panel-1);
+  box-shadow: var(--shadow-card);
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+}
+body :is(.info-icon-tip, .info-icon) { color: var(--text-3); }
+body .metric-card { border-radius: 0; border: 0; background: none; padding: 14px 18px; min-height: 98px; }
+body .metric-card-button:hover { background-color: var(--panel-2); }
+body .metric-value { font-size: 26px; font-weight: 630; line-height: 1.2; margin-top: 6px; }
+body .metric-note { font-size: 12px; margin-top: 5px; }
+.workspace .updates-page > .action-status-box { margin-top: 0; border-left: 3px solid var(--blue); }
+.workspace .updates-version-row.active { border-color: var(--accent); background: #28231e; }
+.backup-modal :is(.backup-meta-grid > div, .backup-panel-actions > button, .restore-button,
+    .restore-target-card, .backup-row, .backup-auto-settings, .backup-auto-number input) { border-radius: 6px; }
+.backup-modal :is(.backup-meta-grid strong, .backup-panel h3, .backup-row strong, .restore-target-card strong) { font-weight: 600; }
+.workspace .compact-summary-grid {
+  overflow: hidden; gap: 1px; border: 1px solid var(--border-1); background: var(--border-1);
+  border-radius: 8px;
+}
+.workspace .compact-summary-grid .metric-card { background-color: var(--panel-1); }
+.workspace .compact-summary-grid .metric-card-button { background: var(--panel-2); }
+.workspace .compact-summary-grid .metric-card-button:hover { background: var(--panel-3); }
+.workspace .metric-card-button:focus-visible { outline-offset: -3px; }
+body :is(.table-scroll, .scroll-list, .ops-card > div, .service-scroll-shell, .history-list, .modal-backdrop, [role=dialog]) {
+  scrollbar-width: thin; scrollbar-color: #505863 transparent;
+}
+.workspace :is(.panel-card, .service-card, .source-card) { transition: border-color .16s; }
+.workspace .panel-card { padding: 19px; }
+.workspace .source-actions-title { align-items: center; margin-bottom: 0; }
+.workspace .source-actions-panel .source-actions-title {
+  display: flex !important;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.workspace .source-actions-panel .source-actions-toolbar { width: auto; }
+.workspace .source-card { grid-template-columns: minmax(0, 1fr); align-content: start; }
+.workspace .source-card-actions { align-self: end; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr)); }
+.workspace .source-card-actions .source-card-button { width: 100%; }
+.workspace .source-card-actions > :first-child:nth-last-child(3) { grid-column: 1 / -1; }
+.workspace :is(.source-card.selected, .community-profile-card.enabled, .service-card.enabled, .mikrotik-scenario-card.active) {
+  background: var(--panel-1); border-color: #3b685e;
+}
+.workspace :is(.source-card:hover, .community-profile-card:hover, .service-card:hover, .mikrotik-scenario-card:not(:disabled):hover) {
+  border-color: #657185;
+}
+.workspace :is(.history-entry, .ops-module-row, .ops-attention-row, .service-job-row, .list-row, .updates-version-row) {
+  background-color: var(--panel-1);
+  border-color: var(--border-1);
+}
+.workspace .history-entry { border-left: 3px solid var(--border-2); }
+.workspace .history-entry.ok { border-left-color: var(--ok); }
+.workspace .history-entry.bad { border-left-color: var(--bad); }
+.workspace .history-entry.warn { border-left-color: var(--warn); }
+body .ok { color: var(--ok); }
+body .warn { color: var(--warn); }
+body .bad { color: var(--bad); }
+body .blue { color: var(--blue); }
+
+/* Publication overview and independent health signals. */
+.ops-dashboard { display: grid; gap: 16px; }
+.ops-hero-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 22px; }
+.ops-hero-fact-tip { max-width: 100%; border-radius: 3px; }
+.ops-hero-fact-tip:is(:hover, :focus-visible, .pinned) .ops-hero-fact-info { background: var(--panel-2); }
+.ops-hero-fact {
+  display: inline-flex; gap: 7px; align-items: center;
+  font-size: 13px; font-weight: 500;
+}
+.ops-hero-fact::before { content: ""; height: 7px; width: 7px; background: currentColor; border-radius: 50%; }
+.ops-hero-fact-info { border: 1px solid currentColor; border-radius: 50%; line-height: 13px; width: 15px; font-size: 11px; text-align: center; }
+.ops-dashboard .ops-grid { margin-top: 0; gap: 16px; }
+.ops-card > .panel-title { padding-bottom: 13px; margin-bottom: 13px; border-bottom: 1px solid var(--border-1); flex-wrap: wrap; }
+.ops-card :is(.ops-attention-row, .ops-module-row) {
+  background: var(--panel-2); border: none;
+}
+.ops-card :is(.ops-attention-main strong, .ops-module-row strong) { color: var(--text-1); }
+.ops-card :is(.ops-attention-detail, .ops-module-row div > span) { color: var(--text-3); }
+.ops-card .ops-attention-dot { box-shadow: none; }
+.ops-dashboard .ops-status-heading { font-size: 12px; text-transform: none; font-weight: 600; }
+.ops-events-card .service-job-row { grid-template-columns: minmax(0, 1fr) auto; border: none; border-bottom: 1px solid var(--border-1); border-radius: 0; }
+.ops-events-card .service-job-main { color: var(--text-1); }
+.ops-events-card .service-job-main span { color: var(--text-3); }
+.ops-dashboard .ops-module-row > div { min-width: 0; }
+.ops-card .ops-status-counts { flex-wrap: wrap; }
+.workspace .ops-module-row .pill { font-size: 11px; }
+.workspace .ops-update-grid > div { gap: 8px; }
+@media (max-width: 680px) {
+  .workspace .help-button .help-button-label { white-space: normal; overflow-wrap: anywhere; }
+  .workspace .route-pagination .help-control { flex: 1 1 116px; }
+  .workspace .panel-card { padding: 14px; }
+  .workspace .panel-title { gap: 8px; flex-wrap: wrap; }
+  .workspace .panel-title h2 { font-size: 16px; }
+  .ops-hero-facts { gap: 7px 14px; }
+  .ops-hero-fact { font-size: 12px; }
+  .ops-dashboard .ops-grid { gap: 12px; }
+  .workspace .ops-grid .ops-card { max-height: 490px; }
+  .workspace .ops-grid .ops-card > :is(.ops-status-sections, .ops-events-list, .ops-module-list, .ops-update-list) { overflow-y: auto !important; }
+  .ops-events-card .service-job-row { grid-template-columns: 1fr; }
+  .workspace :is(.primary-button, .ghost-button, .danger-button) { white-space: normal !important; }
+}

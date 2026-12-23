@@ -211,6 +211,8 @@ jobs:
           import urllib.request
           from pathlib import Path
 
+          from html.parser import HTMLParser
+
           from app.maintenance import write_state
 
           url = "http://127.0.0.1:8088"
@@ -221,6 +223,27 @@ jobs:
           with client.open(login, timeout=10) as response:
               session = json.load(response)
           assert session.get("csrf_token")
+
+          class DiagnosticAssets(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.urls = set()
+
+              def handle_starttag(self, tag, attrs):
+                  for key, value in attrs:
+                      if key in {"href", "src"}:
+                          assert value.startswith("/diagnostics-ui/assets/"), value
+                          self.urls.add(value)
+
+          with client.open(f"{url}/", timeout=10) as response:
+              assets = DiagnosticAssets()
+              assets.feed(response.read().decode())
+              assets.close()
+          assert {".js", ".css", ".svg"} <= {Path(path).suffix for path in assets.urls}
+          for path in assets.urls:
+              with client.open(url + path, timeout=10) as response:
+                  assert response.status == 200 and response.read(1), path
+
           subprocess.check_call(["docker", "compose", "-f", "docker-compose.yml", "-f",
                                  "docker-compose.portal.yml", "restart", "the333-bgp-backend"])
           for attempt in range(45):

@@ -1,0 +1,168 @@
+.ghost-button,
+.primary-button,
+.small-action-button,
+.time-button,
+.icon-button {
+  white-space: nowrap !important;
+}
+
+.ghost-button,
+.primary-button {
+  font-size: 13px !important;
+}
+
+.small-action-button {
+  font-size: 12px !important;
+}
+
+.help-button {
+  position: relative;
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  white-space: nowrap !important;
+  padding-right: 34px !important;
+  min-width: max-content;
+}
+
+.help-button .help-button-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.help-control { display: inline-flex; min-width: 0; position: relative; }
+.help-control > .help-button { width: 100%; }
+.help-control > .info-tip {
+  position: absolute;
+  right: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.help-button.small-action-button {
+  padding-right: 30px !important;
+}
+
+.help-button.small-action-button + .info-tip {
+  right: 9px;
+}
+
+.info-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: help;
+  flex: 0 0 auto;
+}
+
+.info-icon-tip {
+  width: 14px;
+  height: 14px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  opacity: .7;
+}
+
+.info-icon-tip:is(:hover, :focus, .pinned) { opacity: 1; }
+.info-tip:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.info-tip-mark { font-size: 9.5px; font-weight: 650; font-style: italic; line-height: 1; }
+.info-tip.issue-tip { min-width: 24px; min-height: 24px; }
+
+.issue-pill {
+  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-1);
+  color: var(--text-2);
+  background: rgba(255, 255, 255, 0.055);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.issue-pill.warn {
+  color: #ffe1a8;
+  border-color: rgba(242, 170, 43, 0.24);
+  background: rgba(242, 170, 43, 0.09);
+}
+
+.issue-pill.bad {
+  color: #ffd1d1;
+  border-color: rgba(255, 92, 92, 0.28);
+  background: rgba(255, 92, 92, 0.1);
+}
+
+.metric-label-row .info-tip {
+  margin-left: 7px;
+}
+
+.the333-tooltip-portal {
+  position: fixed !important;
+  z-index: 2147483647 !important;
+  display: block !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  width: min(360px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: min(420px, calc(100vh - 24px));
+  overflow: auto;
+  padding: 14px 15px;
+  border-radius: 16px;
+  border: 1px solid rgba(139, 160, 255, 0.45);
+  background: #070b18 !important;
+  color: #eef3ff !important;
+  box-shadow:
+    0 28px 88px rgba(0, 0, 0, 0.9),
+    0 0 0 1px rgba(255, 255, 255, 0.05);
+  pointer-events: none;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  text-align: left;
+  font-size: 12px;
+  line-height: 1.55;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.the333-tooltip-portal.pinned {
+  pointer-events: auto;
+}
+
+.quick-actions-grid {
+  grid-template-columns: repeat(2, minmax(260px, 1fr)) !important;
+}
+
+.quick-action-button {
+  width: 100%;
+}
+
+.source-actions-toolbar {
+  gap: 10px !important;
+}
+
+.panel-card,
+.metric-card,
+.hero-card,
+.service-card,
+.time-modal {
+  overflow: visible;
+}
+
+@media (max-width: 760px) {
+  .quick-actions-grid {
+    grid-template-columns: 1fr !important;
+  }
+
+  .help-button {
+    width: 100%;
+    min-width: 0;
+  }
+}
