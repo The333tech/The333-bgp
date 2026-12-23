@@ -26,6 +26,19 @@ class DnsCacheTests(unittest.TestCase):
             networks, stat = main.dns_resolve_ipv4("example.com", self.cache)
         return {str(net) for net in networks}, stat
 
+    def test_grace_accepts_only_sub_microsecond_clock_rounding(self):
+        for lag, retained in ((0.00000024, True), (1.0, False)):
+            with self.subTest(lag=lag):
+                self.cache = {"domains": {}}
+                self.resolve(0, ["8.8.8.8"])
+                with patch.object(main.time, "time", return_value=self.epoch + 1 - lag):
+                    _, stats = main.apply_service_dns_lookup(self.cache, {"9.9.9.9"}, {
+                        "domain": "example.com", "resolve_status": "resolved",
+                        "checked_at": datetime.fromtimestamp(self.epoch + 1, timezone.utc).isoformat(),
+                        "error": None, "warning": None, "ignored": 0, "current_ips": ["9.9.9.9"],
+                    })
+                self.assertEqual("8.8.8.8" in stats["stale_ips"], retained)
+
     def test_temporary_failure_keeps_fresh_answer_without_extending_lease(self):
         self.resolve(0, ["8.8.8.8"])
         error = socket.gaierror(socket.EAI_AGAIN, "temporary failure")

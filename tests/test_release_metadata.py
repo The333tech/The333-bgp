@@ -182,7 +182,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.assertIn("BGP_DOCKER_BRIDGE_HOPS=1", env_example)
         self.assertIn('elif [ "${BGP_TTL_SECURITY_ENABLED}" = "true" ]; then', entrypoint)
         self.assertIn('direct_transport_ttl=$((BGP_DOCKER_BRIDGE_HOPS + 1))', entrypoint)
-        self.assertIn("GTSM requires matching TTL security on MikroTik", installer)
+        self.assertIn("GTSM требует такой же настройки TTL на MikroTik", installer)
 
     def test_auth_proxy_config_values_are_not_logged_raw(self) -> None:
         app = (ROOT / "app" / "main.py").read_text(encoding="utf-8")

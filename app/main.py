@@ -631,7 +631,7 @@ def read_product_version() -> str:
     except Exception:
         pass
 
-    return "0.96b"
+    return "0.97b"
 
 
 def product_version_weight(value: str) -> tuple[int, int, int, int]:
@@ -8655,7 +8655,8 @@ def apply_service_dns_lookup(
         within_grace = False
 
         if not is_current and stale_since_ts is not None:
-            within_grace = 0 <= (now_ts - stale_since_ts) <= SERVICE_DNS_CACHE_GRACE_SECONDS
+            # ISO timestamps are rounded to microseconds; time.time() can lag by a fraction of one.
+            within_grace = -1e-6 <= (now_ts - stale_since_ts) <= SERVICE_DNS_CACHE_GRACE_SECONDS
 
         if is_current or within_grace:
             active_ips.add(ip)

@@ -5,7 +5,10 @@ PROJECT_DIR="${THE333_PROJECT_DIR:-/opt/the333-bgp}"
 INSTALL_CHANNEL="${THE333_CHANNEL:-beta}"
 INSTALL_VERSION="${THE333_VERSION:-}"
 RELEASE_INDEX_URL="${PRODUCT_UPDATE_MANIFEST_URL:-https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=20}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 INSTALL_SOURCE_DIR="${SCRIPT_DIR}"
 DRY_RUN="false"
 NON_INTERACTIVE="false"
@@ -67,7 +70,7 @@ ask() {
   local default="$2"
   local value
   require_tty
-  read -r -p "${prompt} [${default}]: " value </dev/tty
+  read -r -p "${prompt} [${default}]: " value </dev/tty || fail "Ввод прерван"
   printf '%s\n' "${value:-$default}"
 }
 
@@ -79,7 +82,7 @@ ask_secret() {
     return 0
   fi
   require_tty
-  read -r -s -p "${prompt}: " value </dev/tty
+  read -r -s -p "${prompt}: " value </dev/tty || fail "Ввод прерван"
   printf '\n' >&2
   printf '%s\n' "${value}"
 }
@@ -93,7 +96,7 @@ confirm() {
     return $?
   fi
   require_tty
-  read -r -p "${prompt} [${default}]: " answer </dev/tty
+  read -r -p "${prompt} [${default}]: " answer </dev/tty || fail "Ввод прерван"
   answer="${answer:-$default}"
   [[ "${answer}" =~ ^[YyДд]$ ]]
 }
@@ -241,6 +244,125 @@ detect_ip() {
   ip route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}'
 }
 
+network_candidates() {
+  python3 - <<'PY'
+import ipaddress
+import json
+import subprocess
+
+def read(*args):
+    return json.loads(subprocess.check_output(["ip", "-j", "-4", *args], timeout=4))
+
+try:
+    devices = read("address", "show", "up", "scope", "global")
+    routes = read("route", "show", "default")
+except (OSError, ValueError, subprocess.SubprocessError):
+    raise SystemExit(0)
+
+private = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+for device in devices:
+    name = device["ifname"]
+    if name.startswith(("docker", "br-", "veth", "tun", "tap", "wg", "awg", "tailscale")):
+        continue
+    for addr in device.get("addr_info", []):
+        if addr.get("family") != "inet" or addr.get("scope") != "global":
+            continue
+        local = ipaddress.ip_interface(f"{addr['local']}/{addr['prefixlen']}")
+        if not any(local.ip in net for net in private):
+            continue
+        gateways = {ipaddress.ip_address(route["gateway"]) for route in routes
+                    if route.get("dev") == name and route.get("gateway")}
+        valid = [ip for ip in gateways if ip in local.network and ip != local.ip]
+        print(local.ip, valid[0] if len(gateways) == len(valid) == 1 else "-")
+PY
+}
+
+choose_network() {
+  local candidates suggested_ip suggested_peer advanced
+  candidates=""
+  suggested_ip="${THE333_BIND_IP:-}"
+  if [[ "${NON_INTERACTIVE}" == "true" ]]; then
+    [[ -n "${PEER_ADDRESS:-}" ]] || fail "PEER_ADDRESS is required for unattended installation"
+    suggested_ip="${suggested_ip:-$(detect_ip || true)}"
+  else
+    candidates="$(network_candidates)"
+    if [[ -n "${candidates}" ]]; then
+      log "Локальные адреса VM: $(awk '{printf "%s%s", (NR>1?", ":""), $1}' <<< "${candidates}")"
+      if [[ "${candidates}" != *$'\n'* ]]; then
+        suggested_ip="${suggested_ip:-${candidates%% *}}"
+      fi
+    fi
+  fi
+  while true; do
+    bind_ip="$(ask_ipv4 "IP этой VM для портала и BGP" "${suggested_ip}" THE333_BIND_IP)"
+    suggested_peer="${PEER_ADDRESS:-}"
+    advanced=false
+    if [[ "${NON_INTERACTIVE}" != "true" ]]; then
+      if ! ip -o -4 address show up | awk -v ip="${bind_ip}" '{split($4,a,"/"); if (a[1]==ip) ok=1} END{exit !ok}'; then
+        log "Этот адрес не назначен активному интерфейсу VM. Проверь IP."
+        suggested_ip=""
+        continue
+      fi
+      if [[ -z "${suggested_peer}" ]]; then
+        suggested_peer="$(awk -v ip="${bind_ip}" '$1==ip && $2!="-" {print $2}' <<< "${candidates}")"
+        if [[ -n "${suggested_peer}" ]]; then
+          log "Предложен шлюз VM. Если MikroTik имеет другой IP, введи его вручную."
+        else
+          log "Шлюз не определён однозначно. Введи IP своего MikroTik."
+        fi
+      fi
+    fi
+    peer_ip="$(ask_ipv4 "IP MikroTik (BGP-пир)" "${suggested_peer}" PEER_ADDRESS)"
+    if [[ "${NON_INTERACTIVE}" != "true" ]]; then
+      if [[ "${peer_ip}" == "${bind_ip}" || "${peer_ip}" == 0.0.0.0 ]]; then
+        log "Нужен адрес роутера, а не адрес VM."
+        continue
+      fi
+      if confirm "Задать ASN, Router ID, next hop, community и защиту TTL вручную? (д/н)" N; then
+        advanced=true
+      fi
+    fi
+    local_as="${LOCAL_AS:-64512}"
+    peer_as="${PEER_AS:-65455}"
+    router_id="${ROUTER_ID:-${bind_ip}}"
+    nexthop="${BGP_NEXTHOP:-${bind_ip}}"
+    community="${BGP_COMMUNITY:-64512:500}"
+    if [[ "${advanced}" == "true" ]]; then
+      local_as="$(ask_asn "ASN сервиса" "${local_as}" LOCAL_AS)"
+      peer_as="$(ask_asn "ASN MikroTik" "${peer_as}" PEER_AS)"
+      router_id="$(ask_ipv4 "Router ID сервиса" "${router_id}" ROUTER_ID)"
+      nexthop="$(ask_ipv4 "BGP next hop" "${nexthop}" BGP_NEXTHOP)"
+      community="$(ask_community "BGP community" "${community}")"
+    fi
+    validate_asn "${local_as}" || fail "invalid LOCAL_AS"
+    validate_asn "${peer_as}" || fail "invalid PEER_AS"
+    validate_ipv4 "${router_id}" || fail "invalid ROUTER_ID"
+    validate_ipv4 "${nexthop}" || fail "invalid BGP_NEXTHOP"
+    validate_community "${community}" || fail "invalid BGP_COMMUNITY"
+    bgp_peer_mode="${BGP_PEER_MODE:-$(detect_bgp_peer_mode "${peer_ip}")}"
+    bgp_ttl_security_enabled="${BGP_TTL_SECURITY_ENABLED:-false}"
+    case "${bgp_ttl_security_enabled,,}" in
+      true|1|yes|on) bgp_ttl_security_enabled=true ;;
+      false|0|no|off) bgp_ttl_security_enabled=false ;;
+      *) fail "BGP_TTL_SECURITY_ENABLED must be true or false" ;;
+    esac
+    if [[ "${bgp_peer_mode}" != direct ]]; then
+      bgp_ttl_security_enabled=false
+    elif [[ "${advanced}" == "true" ]]; then
+      bgp_ttl_security_enabled=false
+      log "GTSM требует такой же настройки TTL на MikroTik. Если включить защиту только с одной стороны, BGP-сессия не установится."
+      if confirm "Включить GTSM? (д/н)" N; then
+        bgp_ttl_security_enabled=true
+      fi
+    fi
+    log "VM: ${bind_ip} (AS ${local_as}) → MikroTik: ${peer_ip} (AS ${peer_as})"
+    log "Router ID: ${router_id}; next hop: ${nexthop}; community: ${community}; режим: ${bgp_peer_mode}; GTSM: ${bgp_ttl_security_enabled}."
+    if [[ "${NON_INTERACTIVE}" == true ]] || confirm "Адрес MikroTik и настройки верны? (д/н)" N; then
+      return 0
+    fi
+  done
+}
+
 detect_bgp_peer_mode() {
   local peer_ip="$1"
   local route
@@ -259,14 +381,14 @@ validate_ipv4() {
   local a b c d
   read -r a b c d <<< "${value}"
   for octet in "$a" "$b" "$c" "$d"; do
-    [[ "${octet}" =~ ^[0-9]+$ ]] || return 1
-    (( octet >= 0 && octet <= 255 )) || return 1
+    [[ "${octet}" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+    (( 10#${octet} <= 255 )) || return 1
   done
 }
 
 validate_asn() {
   local value="$1"
-  [[ "${value}" =~ ^[0-9]+$ ]] || return 1
+  [[ "${value}" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
   (( value > 0 && value <= 4294967295 ))
 }
 
@@ -903,7 +1025,7 @@ fetch_install_index() {
 }
 
 download_repo_if_needed() {
-  if [[ -f "${SCRIPT_DIR}/docker/backend.Dockerfile" && -d "${SCRIPT_DIR}/app" && -d "${SCRIPT_DIR}/portal" ]]; then
+  if [[ -n "${SCRIPT_DIR}" && -f "${SCRIPT_DIR}/docker/backend.Dockerfile" && -d "${SCRIPT_DIR}/app" && -d "${SCRIPT_DIR}/portal" ]]; then
     printf '%s\n' "${SCRIPT_DIR}"
     return 0
   fi
@@ -929,6 +1051,14 @@ download_repo_if_needed() {
   if ! version_json="$(printf '%s' "${manifest}" | select_install_version_json)"; then
     rm -rf "${tmp}"
     fail "requested release is not in the manifest"
+  fi
+  if [[ "${RELEASE_INDEX_URL}" == https://api.github.com/repos/The333tech/The333-bgp/releases* ]] &&
+    ! python3 -c 'import json,re,sys
+v = json.load(sys.stdin)["version"]
+match = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?b?", v)
+sys.exit(0 if match and tuple(map(int, match.groups())) >= (0, 97) else 1)' <<< "${version_json}"; then
+    rm -rf "${tmp}"
+    fail "Нужен выпуск с порталом React v0.97b или новее. Проверь доступность релиза на GitHub."
   fi
   archive_url="$(printf '%s' "${version_json}" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("archive_url") or "").strip())')"
   sha="$(printf '%s' "${version_json}" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("sha256") or "").strip())')"
@@ -977,7 +1107,7 @@ PY
 copy_project_files() {
   local src="$1"
   local preserve_config="${2:-false}"
-  log "Step 3/7: Copying project files into ${PROJECT_DIR}."
+  log "Step 4/7: Copying project files into ${PROJECT_DIR}."
   sudo_cmd mkdir -p "${PROJECT_DIR}"
   sudo_cmd chown "$(id -u):$(id -g)" "${PROJECT_DIR}"
 
@@ -1022,53 +1152,30 @@ copy_project_files() {
 }
 
 write_env() {
-  log "Step 4/7: Creating .env with network, BGP and portal settings."
+  local src="$1"
+  log "Step 3/7: Настройка сети, BGP и портала."
   local bind_ip local_as router_id nexthop peer_ip peer_as community bgp_peer_mode bgp_ttl_security_enabled web_user web_password web_password_hash update_url host_updater_token generated_password product_version image_mode
-  bind_ip="$(ask_ipv4 "IP VM, на котором слушать портал/BGP" "${THE333_BIND_IP:-$(detect_ip || true)}" "THE333_BIND_IP")"
-  [[ -n "${bind_ip}" ]] || bind_ip="0.0.0.0"
-  local_as="$(ask_asn "ASN сервиса The333-BGP (private ASN: 64512-65534)" "${LOCAL_AS:-64512}" "LOCAL_AS")"
-  router_id="$(ask_ipv4 "Router ID сервиса" "${ROUTER_ID:-${bind_ip}}" "ROUTER_ID")"
-  nexthop="$(ask_ipv4 "BGP nexthop" "${BGP_NEXTHOP:-${bind_ip}}" "BGP_NEXTHOP")"
-  peer_ip="$(ask_ipv4 "IP MikroTik/BGP peer" "${PEER_ADDRESS:-192.168.1.1}" "PEER_ADDRESS")"
-  peer_as="$(ask_asn "ASN MikroTik/BGP peer" "${PEER_AS:-65455}" "PEER_AS")"
-  community="$(ask_community "BGP community по умолчанию" "${BGP_COMMUNITY:-64512:500}")"
-  bgp_peer_mode="${BGP_PEER_MODE:-$(detect_bgp_peer_mode "${peer_ip}")}"
-  bgp_ttl_security_enabled="${BGP_TTL_SECURITY_ENABLED:-false}"
-  case "${bgp_ttl_security_enabled,,}" in
-    true|1|yes|on) bgp_ttl_security_enabled="true" ;;
-    false|0|no|off) bgp_ttl_security_enabled="false" ;;
-    *) fail "BGP_TTL_SECURITY_ENABLED must be true or false" ;;
-  esac
-  if [[ "${bgp_peer_mode}" == "direct" && "${NON_INTERACTIVE}" != "true" ]]; then
-    log "GTSM requires matching TTL security on MikroTik; enabling it on only one side breaks the BGP session."
-    if confirm "Включить GTSM/TTL security для прямого peer?" "N"; then
-      bgp_ttl_security_enabled="true"
-    else
-      bgp_ttl_security_enabled="false"
-    fi
-  elif [[ "${bgp_peer_mode}" != "direct" ]]; then
-    bgp_ttl_security_enabled="false"
-  fi
-  log "BGP peer mode: ${bgp_peer_mode}; GTSM: ${bgp_ttl_security_enabled}."
+  choose_network
   web_user="admin"
   log "Портал запросит только пароль; внутренняя учётная запись admin фиксирована."
-  web_password="$(ask_secret "Пароль портала. Enter = сгенерировать")"
   generated_password="false"
-  if [[ -z "${web_password}" ]]; then
-    if need_cmd openssl; then
-      web_password="$(openssl rand -base64 24 | tr -d '\n')"
-    else
-      web_password="$(tr -dc 'A-Za-z0-9_@%+=:,.-' </dev/urandom | head -c 32)"
+  while true; do
+    web_password="$(ask_secret "Пароль портала (от 8 символов). Enter = сгенерировать")"
+    if [[ -z "${web_password}" ]]; then
+      web_password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+      generated_password="true"
     fi
-    generated_password="true"
-  fi
-  validate_password "${web_password}" || fail "portal password must be at least 8 characters"
+    validate_password "${web_password}" && break
+    [[ "${NON_INTERACTIVE}" != "true" ]] || fail "portal password must be at least 8 characters"
+    log "Слишком короткий пароль. Попробуй ещё раз."
+  done
   web_password_hash="$(make_password_hash "${web_password}")"
 
+  copy_project_files "${src}" "false"
   update_url="${PRODUCT_UPDATE_MANIFEST_URL:-https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=20}"
   host_updater_token="${HOST_UPDATER_TOKEN:-$(make_token)}"
   product_version="$(tr -d '[:space:]' < "${PROJECT_DIR}/VERSION" 2>/dev/null || true)"
-  product_version="${product_version:-0.96b}"
+  product_version="${product_version:-0.97b}"
   image_mode="$(runtime_image_mode)"
   RESOLVED_GOBGP_IMAGE=""
   RESOLVED_BACKEND_IMAGE=""
@@ -1304,7 +1411,7 @@ ensure_env_defaults() {
 
   local product_version update_url backup_env
   product_version="$(tr -d '[:space:]' < "${PROJECT_DIR}/VERSION" 2>/dev/null || true)"
-  product_version="${product_version:-0.96b}"
+  product_version="${product_version:-0.97b}"
   update_url="${PRODUCT_UPDATE_MANIFEST_URL:-$(awk -F= '$1 == "PRODUCT_UPDATE_MANIFEST_URL" {print $2; exit}' "${PROJECT_DIR}/.env" | tr -d '[:space:]')}"
   update_url="${update_url:-https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=20}"
 
@@ -1417,8 +1524,7 @@ first_install() {
     return 0
   fi
 
-  copy_project_files "${src}" "false"
-  write_env
+  write_env "${src}"
   log "Step 5/7: Installing isolated host updater service."
   install_host_updater_service
 
