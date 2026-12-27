@@ -84,6 +84,51 @@ class PreviewTests(IsolatedRoutes):
         self.assertEqual(again["diff_vs_current_advertised"]["add_first_50"], ["9.9.9.9/32"])
         self.assertNotIn("9.9.9.9", main.SERVICE_DNS_CACHE_FILE.read_text())
 
+    def test_coverage_review_is_exact_single_use_and_never_waives_ceiling(self):
+        proposed = {"8.0.0.0/8": []}
+        self.stub("collect_publication_plan", return_value=(proposed, {}, list(proposed)))
+        self.enterContext(patch.object(main, "MAX_DELTA_PERCENT", 35))
+        backup = self.stub("create_system_backup", return_value={})
+        preview = main.build_service_apply_preview()
+        self.assertIn("coverage_added", preview["change"]["reasons"])
+        self.assertEqual(preview["change"]["coverage_added_addresses"], 2**24)
+        with self.assertRaises(main.RoutePolicyReviewRequired):
+            main.update_now(preview_id=preview["preview_id"])
+        preview = main.build_service_apply_preview()
+        with self.assertRaises(main.RoutePolicyReviewRequired):
+            main.apply_reviewed_routes(preview["preview_id"], "f" * 64)
+        with patch.object(main, "MAX_PREFIXES", 0):
+            preview = main.build_service_apply_preview()
+            self.assertTrue(preview["blocked_reason"])
+            with self.assertRaises(main.RoutePolicyReviewRequired):
+                main.apply_reviewed_routes(preview["preview_id"], preview["change"]["candidate_sha256"])
+        self.add.assert_not_called()
+        self.delete.assert_not_called()
+        preview = main.build_service_apply_preview()
+        digest = preview["change"]["candidate_sha256"]
+        main.apply_reviewed_routes(preview["preview_id"], digest)
+        self.assertEqual(self.live, set(proposed))
+        backup.assert_called_once()
+        with self.assertRaises(main.RoutePolicyReviewRequired):
+            main.apply_reviewed_routes(preview["preview_id"], digest)
+
+    def test_source_preview_is_bound_to_toggle_and_never_persists_until_confirmed(self):
+        config = main.read_sources_config.return_value
+        main.read_sources_config.side_effect = lambda: main.read_json(main.SOURCES_FILE, config)
+        main.write_json_atomic(main.SOURCES_FILE, config)
+        self.stub("backup_sources_file", return_value=None)
+        preview = main.build_service_apply_preview(("base", False))
+        self.assertTrue(main.read_sources_config()[0]["enabled"])
+        self.assertEqual(preview["diff_vs_current_advertised"]["delete_count"], 1)
+        with self.assertRaises(main.RoutePolicyReviewRequired):
+            main.apply_reviewed_routes(preview["preview_id"], None)
+        preview = main.build_service_apply_preview(("base", False))
+        result, code = main.set_source_enabled_and_update("base", False, preview["preview_id"])
+        self.assertEqual(code, 200, result)
+        self.assertFalse(main.read_sources_config()[0]["enabled"])
+        self.assertNotIn(self.base, self.live)
+        self.assertEqual(self.collect.call_count, 2)
+
     def test_downloads_only_commit_after_success_and_skip_newer_data(self):
         plan = main.RoutePreview({}, "baseline", main.RouteOrigins())
         url = "https://example.org/list"

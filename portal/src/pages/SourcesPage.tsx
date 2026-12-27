@@ -3,7 +3,8 @@ import { useMemo, useState } from "react";
 import { motion } from "motion/react";
 import { IconCheck, IconEdit, IconX } from "@tabler/icons-react";
 import { type AuthState, apiFetch } from "../api/client";
-import type { PortalData, SourcePreviewResponse, ManualSourceResponse } from "../types/portal";
+import { ModulePreview, reviewPayload } from "../components/RouteTasks";
+import type { ServiceApplyPreviewResponse, PortalData, SourcePreviewResponse, ManualSourceResponse } from "../types/portal";
 import { formatDate } from "../lib/format";
 import { InfoTip, HelpButton } from "../components/ui/Hints";
 import { MetricCard } from "../components/ui/Cards";
@@ -30,10 +31,10 @@ function sourceStatusHelp(source: { name: string; enabled: boolean }): string {
   return source.enabled
     ? `Источник включён:
 1. ${source.name} участвует в итоговом списке маршрутов;
-2. При выключении портал сразу пересчитает и применит маршруты.`
+2. При выключении сначала появится расчёт изменений.`
     : `Источник выключен:
 1. ${source.name} не участвует в итоговом списке маршрутов;
-2. При включении портал сразу пересчитает и применит маршруты.`;
+2. При включении сначала появится расчёт изменений.`;
 }
 
 function localizeSourceDescription(description?: string): string {
@@ -123,84 +124,42 @@ export function SourcesPage({
     }
   };
 
+  const [proposal, setProposal] = useState<{ name: string; enabled: boolean; plan: ServiceApplyPreviewResponse } | null>(null);
   const setSourceEnabled = async (name: string, enabled: boolean) => {
-    const actionName = `${enabled ? "enable" : "disable"}:${name}`;
-
-    if (!confirm(`${enabled ? "Включить" : "Выключить"} источник "${name}" и сразу применить маршруты?`)) {
-      setActionStatus("Действие отменено.");
-      return;
-    }
-
+    if (busyAction) return;
+    setBusyAction("toggle-preview");
+    setActionStatus("Считаю изменения маршрутов. Настройки пока не меняются.");
     try {
-      setBusyAction(actionName);
-      setActionStatus(`${enabled ? "Включаю" : "Выключаю"} источник ${name} и применяю маршруты...`);
-
-      const payload = await apiFetch<{
-        ok: boolean;
-        name: string;
-        enabled: boolean;
-        backup: string | null;
-        update?: {
-          apply?: {
-            advertised_count?: number;
-            added?: number;
-            deleted?: number;
-          };
-        };
-      }>("/api/sources/set-enabled-update", auth, {
-        method: "POST",
-        body: JSON.stringify({ name, enabled })
+      const plan = await apiFetch<ServiceApplyPreviewResponse>("/api/sources/toggle-preview", auth, {
+        method: "POST", body: JSON.stringify({ name, enabled })
       });
-
-      const apply = payload.update?.apply;
-      setActionStatus(
-        `Источник ${payload.name} ${payload.enabled ? "включён" : "выключен"} и применён. Опубликовано ${apply?.advertised_count ?? "—"}, добавлено ${apply?.added ?? "—"}, удалено ${apply?.deleted ?? "—"}.`
-      );
-
-      await onRefresh();
+      if (!plan.ok || !plan.change || !plan.preview_id) throw new Error("Не удалось проверить расчёт.");
+      setProposal({ name, enabled, plan });
+      setActionStatus(null);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-
-      if (enabled && message.includes("too many prefixes")) {
-        const allowLarge = confirm(
-          `${name} даёт слишком большой набор маршрутов. Разрешить большое применение вручную?`
-        );
-
-        if (allowLarge) {
-          try {
-            setBusyAction(actionName);
-            const payload = await apiFetch<{
-              ok: boolean;
-              name: string;
-              enabled: boolean;
-              update?: {
-                apply?: {
-                  advertised_count?: number;
-                  added?: number;
-                  deleted?: number;
-                };
-              };
-            }>("/api/sources/set-enabled-update", auth, {
-              method: "POST",
-              body: JSON.stringify({ name, enabled, allow_large: true })
-            });
-
-            const apply = payload.update?.apply;
-            setActionStatus(
-              `Большой источник ${payload.name} включён и применён. Опубликовано ${apply?.advertised_count ?? "—"}, добавлено ${apply?.added ?? "—"}, удалено ${apply?.deleted ?? "—"}.`
-            );
-            await onRefresh();
-            return;
-          } catch (largeError) {
-            setActionStatus(largeError instanceof Error ? largeError.message : String(largeError));
-            return;
-          }
-        }
-      }
-
-      setActionStatus(`${message}. Изменение источника откатилось, маршруты не применялись частично.`);
+      setActionStatus(error instanceof Error ? error.message : String(error));
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const commitToggle = async () => {
+    if (!proposal || busyAction || proposal.plan.blocked_reason) return;
+    const { name, enabled, plan } = proposal;
+    setBusyAction("toggle-apply");
+    try {
+      const payload = await apiFetch<{ update: { apply: { advertised_count: number; added: number; deleted: number } } }>(
+        "/api/sources/set-enabled-update", auth, {
+          method: "POST", body: JSON.stringify({ name, enabled, ...reviewPayload(plan) })
+        });
+      const apply = payload.update.apply;
+      setActionStatus(`Источник ${name} ${enabled ? "включён" : "выключен"}. Опубликовано ${apply.advertised_count}, добавлено ${apply.added}, удалено ${apply.deleted}.`);
+    } catch (error) {
+      setActionStatus(error instanceof Error ? error.message : "Нет подтверждения. Проверьте состояние источника.");
+    } finally {
+      setProposal(null);
+      setBusyAction(null);
+      await onRefresh();
     }
   };
 
@@ -315,7 +274,6 @@ export function SourcesPage({
             const manualCount = source.manual_entries?.length ?? 0;
             const staticCount = source.prefixes?.length ?? 0;
             const value = source.url ?? `${staticCount} CIDR · ${manualCount} ручных строк`;
-            const enableAction = `${source.enabled ? "disable" : "enable"}:${source.name}`;
             const freshness = data.sources?.freshness?.[source.name];
 
             return (
@@ -389,18 +347,10 @@ export function SourcesPage({
                   </HelpButton>
                   <HelpButton
                     className={`source-card-button source-toggle-button ${source.enabled ? "enabled" : ""}`}
-                    disabled={busyAction === enableAction}
+                    disabled={!!busyAction}
                     onClick={() => setSourceEnabled(source.name, !source.enabled)}
                     helpLabel={source.enabled ? `Выключить источник ${source.name}` : `Включить источник ${source.name}`}
-                    helpText={source.enabled
-                      ? `Выключить источник:
-1. Сразу выключит источник в sources.json;
-2. Пересчитает итоговый список маршрутов;
-3. Применит изменения в GoBGP.`
-                      : `Включить источник:
-1. Сразу включит источник в sources.json;
-2. Пересчитает итоговый список маршрутов;
-3. Применит изменения в GoBGP.`}
+                    helpText="Показать расчёт для всего набора с этим изменением. Настройки и маршруты изменятся только после подтверждения."
                   >
                     {source.enabled ? "Выключить" : "Включить"}
                   </HelpButton>
@@ -410,6 +360,19 @@ export function SourcesPage({
           })}
         </div>
       </div>
+
+      {proposal && (
+        <DialogPanel className="source-preview-modal" label="Изменение источника">
+          <div className="panel-title"><h2>{proposal.enabled ? "Включить" : "Выключить"} {proposal.name}?</h2></div>
+          <ModulePreview preview={proposal.plan} />
+          <div className="timezone-actions">
+            <button type="button" className="ghost-button" disabled={!!busyAction} onClick={() => setProposal(null)}>Отмена</button>
+            <button type="button" className="primary-button" disabled={!!busyAction || !!proposal.plan.blocked_reason} onClick={() => void commitToggle()}>
+              {busyAction ? "Применяю..." : proposal.plan.change?.requires_approval ? "Подтвердить большое изменение" : "Подтвердить и применить"}
+            </button>
+          </div>
+        </DialogPanel>
+      )}
 
       {sourcePreviewOpen && sourcePreview && (
         <DialogPanel className="source-preview-modal" label={`Предпросмотр ${sourcePreview.source?.name ?? "источника"}`}>
@@ -476,7 +439,7 @@ export function SourcesPage({
                   await setSourceEnabled(name, true);
                 }}
               >
-                Включить и применить
+                Рассчитать включение
               </button>
             )}
             <button

@@ -208,9 +208,10 @@ class RoutePolicyReviewRequired(RuntimeError):
     SOURCE_FAILURES = {"manual_dns_incomplete", "invalid_source"}
     MESSAGES = {
         "stale_preview": "Маршруты или настройки изменились; повторите предпросмотр.",
-        "changed_after_backup": "Маршруты изменились после резервирования; повторите предпросмотр.",
+        "changed_after_backup": "Маршруты изменились после резервирования. Публикация не начиналась. Повторите предпросмотр.",
         "exclusions_incomplete": "Изменение исключений не завершено; автоматическое применение заблокировано.",
-        "large_change": "Большое изменение маршрутов или охвата требует предпросмотра и подтверждения в разделе маршрутов.",
+        "large_change": "Значительное изменение маршрутов, Community или охвата IPv4 требует предпросмотра и подтверждения в разделе «Модули сервисов».",
+        "route_limits": "Число маршрутов выходит за допустимые пределы. Измените источники или модули и повторите расчёт.",
         "manual_dns_incomplete": "DNS не ответил для ручных доменов, пригодной копии нет. Маршруты не изменены. Проверьте предпросмотр ручного источника и повторите сбор.",
         "invalid_source": "Не удалось получить корректный список IPv4, пригодной копии нет. Маршруты не изменены. Проверьте предпросмотр источников.",
     }
@@ -292,6 +293,10 @@ class RoutePreview:
     downloads: dict[str, tuple[bytes, dict[str, Any]]] = field(default_factory=dict)
     key: str = field(default_factory=lambda: secrets.token_hex(16))
     deadline: float = 0
+    toggle: tuple[str, bool] | None = None
+    proposed_sources: list[dict[str, Any]] | None = None
+    change: dict[str, Any] = field(default_factory=dict)
+    approved: bool = False
 
 
 # One bounded, single-use plan per backend process. Never accept routes from the browser.
@@ -2323,9 +2328,15 @@ def collect_static_prefixes_from_sources(sources: list[dict[str, Any]]) -> tuple
     return prefixes, meta
 
 
+def collection_sources() -> list[dict[str, Any]]:
+    plan = COLLECTING_PREVIEW.get()
+    if plan is not None and plan.proposed_sources is not None:
+        return plan.proposed_sources
+    return read_sources_config()
+
+
 def collect_static_prefixes() -> tuple[list[str], dict[str, Any]]:
-    sources = read_sources_config()
-    return collect_static_prefixes_from_sources(sources)
+    return collect_static_prefixes_from_sources(collection_sources())
 
 
 def normalize_community(value: Any) -> str | None:
@@ -2495,7 +2506,7 @@ def collect_prefixes_for_source_names(source_names: list[str]) -> tuple[set[ipad
         return set(), []
 
     wanted = set(source_names)
-    sources = read_sources_config()
+    sources = collection_sources()
 
     collected: set[ipaddress.IPv4Network] = set()
     stats: list[dict[str, Any]] = []
@@ -4712,13 +4723,14 @@ def apply_route_exclusions(
             raise RoutePolicyReviewRequired("stale_preview")
         state = read_route_exclusions_state()
         backup = create_system_backup(trigger="route_exclusions", reason="before route exclusion change")
-        state["pending"] = {"exclusions": preview["exclusions"], "started_at": now_iso()}
-        write_json_atomic(ROUTE_EXCLUSIONS_FILE, state)
         with origin_collection():
             candidate, _ = collect_route_policy_candidate(preview["exclusions"])
             if route_plan_sha256(candidate) != candidate_sha256:
                 raise RoutePolicyReviewRequired("changed_after_backup")
             prefixes = sort_prefixes(candidate)
+            # Only replace an earlier recovery marker at the boundary of a new publication.
+            state["pending"] = {"exclusions": preview["exclusions"], "started_at": now_iso()}
+            write_json_atomic(ROUTE_EXCLUSIONS_FILE, state)
             apply_result = apply_prefixes(prefixes, route_communities=candidate)
             write_last_good_snapshot(prefixes, candidate)
         state["active"] = preview["exclusions"]
@@ -4735,7 +4747,7 @@ def apply_route_exclusions(
         return result
 
 
-def validate_update_safety(prefixes: list[str], force_reannounce: bool = False) -> dict[str, Any]:
+def validate_update_safety(prefixes: list[str], force_reannounce: bool = False, *, reviewed=False) -> dict[str, Any]:
     new_count = len(prefixes)
     previous_count = len(read_lines(ADVERTISED_FILE))
 
@@ -4763,7 +4775,7 @@ def validate_update_safety(prefixes: list[str], force_reannounce: bool = False) 
         drop_percent = round(((previous_count - new_count) / previous_count) * 100, 3)
         checks["drop_percent"] = drop_percent
 
-        if drop_percent > MAX_DELTA_PERCENT:
+        if drop_percent > MAX_DELTA_PERCENT and not reviewed:
             checks["ok"] = False
             checks["warnings"].append(
                 f"prefix count drop {drop_percent}% exceeds MAX_DELTA_PERCENT={MAX_DELTA_PERCENT}%"
@@ -4856,15 +4868,39 @@ def verify_preview(plan: RoutePreview) -> None:
         raise RoutePolicyReviewRequired("stale_preview")
 
 
-def take_preview(key: str) -> RoutePreview:
+def route_limit_reason(count: int) -> str | None:
+    minimum = max(MIN_PREFIXES_TO_APPLY, MIN_EXPECTED_PREFIXES)
+    if count < minimum or count > MAX_PREFIXES:
+        return f"Маршрутов: {count}. Допустимо от {minimum} до {MAX_PREFIXES}. Измените состав маршрутов."
+    return None
+
+
+def take_preview(key: str, approval: str | None = None, toggle: tuple[str, bool] | None = None) -> RoutePreview:
     global prepared_preview
     with PREVIEW_LOCK:
         plan = prepared_preview
-        if plan is None or plan.key != key:
+        if plan is None or plan.key != key or plan.toggle != toggle:
             raise RoutePolicyReviewRequired("stale_preview")
         prepared_preview = None
     verify_preview(plan)
+    if route_limit_reason(len(plan.routes)):
+        raise RoutePolicyReviewRequired("route_limits")
+    if approval is not None and approval != plan.change["candidate_sha256"]:
+        raise RoutePolicyReviewRequired("stale_preview")
+    if plan.change["requires_approval"]:
+        if approval is None:
+            raise RoutePolicyReviewRequired("large_change")
+        create_system_backup(trigger="route_review", reason="before reviewed route change")
+        verify_preview(plan)
+        plan.approved = True
     return plan
+
+
+def apply_reviewed_routes(key: str, approval: str | None) -> dict[str, Any]:
+    with ROUTE_MUTATION_LOCK:
+        if publication_is_paused():
+            raise PublicationPaused("Публикация маршрутов приостановлена.")
+        return update_now(preview_id=take_preview(key, approval))
 
 
 def collect_publication_plan(exclusion_state):
@@ -4921,14 +4957,14 @@ def commit_preview_caches(plan: RoutePreview) -> None:
 @service_dns_collection()
 @capture_route_origins
 def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", allow_large: bool = False,
-                       preview_id: str | None = None) -> dict[str, Any]:
+                       preview_id: str | RoutePreview | None = None) -> dict[str, Any]:
     if publication_is_paused():
         raise PublicationPaused("Публикация маршрутов приостановлена. Возобновите её явно.")
     exclusion_state = read_route_exclusions_state()
     if exclusion_state["pending"] is not None:
         raise RoutePolicyReviewRequired("exclusions_incomplete")
     started = time.time()
-    plan = take_preview(preview_id) if preview_id is not None else None
+    plan = take_preview(preview_id) if isinstance(preview_id, str) else preview_id
     if plan is None:
         route_communities, meta, _ = collect_publication_plan(exclusion_state)
     else:
@@ -4951,9 +4987,12 @@ def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", 
     previous_prefixes, previous_attributes = read_last_good_snapshot()
     previous_routes = {prefix: previous_attributes.get(prefix, []) for prefix in previous_prefixes}
     change = assess_route_change(previous_routes, route_communities, MAX_DELTA_PERCENT)
-    if change["requires_approval"]:
+    if plan is not None and plan.change != change:
+        raise RoutePolicyReviewRequired("stale_preview")
+    reviewed = plan is not None and plan.approved
+    if change["requires_approval"] and not reviewed:
         raise RoutePolicyReviewRequired("large_change")
-    safety = validate_update_safety(prefixes, force_reannounce=force_reannounce)
+    safety = validate_update_safety(prefixes, force_reannounce=force_reannounce, reviewed=reviewed)
     safety["route_change"] = change
     safety["allow_large"] = allow_large
     safety["max_prefixes"] = MAX_PREFIXES
@@ -4998,7 +5037,7 @@ def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", 
 
 
 def update_now(force_reannounce: bool = False, trigger: str = "manual", allow_large: bool = False,
-               preview_id: str | None = None) -> dict[str, Any]:
+               preview_id: str | RoutePreview | None = None) -> dict[str, Any]:
     with ROUTE_MUTATION_LOCK:
         revisions = route_setting_revisions()
         try:
@@ -5859,42 +5898,48 @@ async def api_sources_set_enabled(request: Request, _: str = Depends(require_aut
     )
 
 
+def toggled_sources(sources: list[dict[str, Any]], name: str, enabled: bool) -> list[dict[str, Any]]:
+    result = copy.deepcopy(sources)
+    for source in result:
+        if source.get("name") == name:
+            source["enabled"] = enabled
+            return validate_sources_config(result)
+    raise HTTPException(status_code=404, detail="Источник не найден.")
+
+
 def set_source_enabled_and_update(
-    name: str,
-    enabled: bool,
-    allow_large: bool,
+    name: str, enabled: bool, preview_id: str | None = None, approval: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     with ROUTE_MUTATION_LOCK:
+        if publication_is_paused():
+            raise HTTPException(status_code=409, detail="Публикация маршрутов приостановлена.")
+        plan = take_preview(preview_id, approval, (name, enabled)) if preview_id else None
         previous_sources = read_sources_config()
-
-        next_sources = copy.deepcopy(previous_sources)
-        found = False
-
-        for source in next_sources:
-            if source.get("name") == name:
-                source["enabled"] = enabled
-                found = True
-                break
-
-        if not found:
-            raise HTTPException(status_code=404, detail=f"source not found: {name}")
-
-        validated = validate_sources_config(next_sources)
-        backup_path = backup_sources_file()
-        write_json_atomic(SOURCES_FILE, validated)
-
+        validated = toggled_sources(previous_sources, name, enabled)
+        with STATE_WRITE_LOCK:
+            if plan is not None:
+                verify_preview(plan)
+                if validated != plan.proposed_sources:
+                    raise RoutePolicyReviewRequired("stale_preview")
+                # Only this one reviewed setting may change before the final live RIB check.
+                plan.revisions["sources"] = hashlib.sha256(json.dumps([validated], sort_keys=True).encode()).hexdigest()
+            backup_path = backup_sources_file()
+            write_json_atomic(SOURCES_FILE, validated)
         try:
-            update_result = update_now(False, "source_toggle", allow_large)
+            update_result = update_now(False, "source_toggle", False, plan)
         except Exception as e:
             log_exception(f"source toggle update failed: {name}", e)
-            write_json_atomic(SOURCES_FILE, previous_sources)
+            with STATE_WRITE_LOCK:
+                restored = read_sources_config() == validated
+                if restored:
+                    write_json_atomic(SOURCES_FILE, previous_sources)
 
             result = {
                 "ok": False,
                 "mode": "source_toggle_update_failed",
                 "name": name,
                 "enabled_requested": enabled,
-                "rolled_back": True,
+                "rolled_back": restored,
                 "error": e.public_message if isinstance(e, RoutePolicyReviewRequired) else public_error("Источник сохранён обратно: обновление маршрутов не выполнено."),
                 "backup": str(backup_path) if backup_path else None,
                 "time": now_iso(),
@@ -5913,25 +5958,45 @@ def set_source_enabled_and_update(
         }, 200
 
 
+def source_toggle_fields(payload: Any) -> tuple[str, bool]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("name"), str) or not payload["name"].strip() or not isinstance(payload.get("enabled"), bool):
+        raise HTTPException(status_code=400, detail="Нужны имя источника и новое состояние.")
+    return payload["name"].strip(), payload["enabled"]
+
+
+def review_fields(payload: dict) -> tuple[str | None, str | None]:
+    key, digest = payload.get("preview_id"), payload.get("approve_sha256")
+    if "preview_id" in payload and (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key)):
+        raise HTTPException(status_code=400, detail="Некорректный расчёт. Повторите предпросмотр.")
+    if "approve_sha256" in payload and (not key or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        raise HTTPException(status_code=400, detail="Подтверждение не соответствует расчёту.")
+    return key, digest
+
+
+@app.post("/api/sources/toggle-preview")
+async def api_source_toggle_preview(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
+    toggle = source_toggle_fields(await request.json())
+    try:
+        result = await asyncio.to_thread(build_service_apply_preview, toggle)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except RoutePolicyReviewRequired as exc:
+        raise HTTPException(status_code=409, detail=exc.public_message) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log_exception("source toggle preview failed", exc)
+        raise HTTPException(status_code=409, detail="Расчёт не выполнен. Проверьте источники и модули. Настройки не изменены.") from exc
+
+
 @app.post("/api/sources/set-enabled-update")
 async def api_sources_set_enabled_update(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
     payload = await request.json()
-    name = str(payload.get("name", "")).strip()
-    enabled = payload.get("enabled")
-    allow_large = bool(payload.get("allow_large", False))
-
-    if not name:
-        raise HTTPException(status_code=400, detail="name is required")
-
-    if not isinstance(enabled, bool):
-        raise HTTPException(status_code=400, detail="enabled must be boolean")
-
-    result, status_code = await asyncio.to_thread(
-        set_source_enabled_and_update,
-        name,
-        enabled,
-        allow_large,
-    )
+    name, enabled = source_toggle_fields(payload)
+    key, digest = review_fields(payload)
+    try:
+        result, status_code = await asyncio.to_thread(set_source_enabled_and_update, name, enabled, key, digest)
+    except RoutePolicyReviewRequired as exc:
+        raise HTTPException(status_code=409, detail=exc.public_message) from exc
     return JSONResponse(result, status_code=status_code)
 
 
@@ -6043,17 +6108,8 @@ def status_full(_: str = Depends(require_auth)) -> JSONResponse:
 
 @app.post("/update")
 async def update(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
-    allow_large = False
-
     try:
-        payload = await request.json()
-        if isinstance(payload, dict):
-            allow_large = bool(payload.get("allow_large", False))
-    except Exception:
-        allow_large = False
-
-    try:
-        return JSONResponse(await asyncio.to_thread(update_now, False, "manual", allow_large))
+        return JSONResponse(await asyncio.to_thread(update_now, False, "manual", False))
     except Exception as e:
         log_exception("manual route update failed", e)
         result = {
@@ -6070,19 +6126,12 @@ async def update(request: Request, _: str = Depends(require_auth)) -> JSONRespon
 
 @app.post("/api/update/job")
 async def update_job(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
-    allow_large = False
-    preview_id = None
-
+    preview_id = approval = None
     try:
         payload = await request.json()
-        if isinstance(payload, dict):
-            allow_large = bool(payload.get("allow_large", False))
-            if "preview_id" in payload:
-                preview_id = payload["preview_id"]
-                if not isinstance(preview_id, str) or not re.fullmatch(r"[a-f0-9]{32}", preview_id):
-                    raise HTTPException(status_code=400, detail="Некорректный расчёт. Повторите предпросмотр.")
-        else:
+        if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="Неверный формат запроса.")
+        preview_id, approval = review_fields(payload)
     except (ValueError, UnicodeError):
         if await request.body():
             raise HTTPException(status_code=400, detail="Не удалось прочитать параметры применения.")
@@ -6092,8 +6141,8 @@ async def update_job(request: Request, _: str = Depends(require_auth)) -> JSONRe
             kind="route_update",
             key="route_update:manual",
             title="Применение маршрутов",
-            target=lambda: update_now(False, "manual", allow_large, preview_id),
-            payload={"allow_large": allow_large, "confirmed_preview": preview_id is not None},
+            target=lambda: apply_reviewed_routes(preview_id, approval) if preview_id else update_now(),
+            payload={"confirmed_preview": preview_id is not None},
         )
     )
 
@@ -10089,13 +10138,16 @@ def dns_freshness(stats: list[dict[str, Any]]) -> dict[str, int]:
 
 
 @service_dns_collection()
-def build_service_apply_preview() -> dict[str, Any]:
+def build_service_apply_preview(toggle: tuple[str, bool] | None = None) -> dict[str, Any]:
     global prepared_preview
     exclusions = read_route_exclusions_state()
     if exclusions["pending"] is not None:
         raise RoutePolicyReviewRequired("exclusions_incomplete")
     with origin_collection() as origins:
         plan = RoutePreview(route_setting_revisions(), publication_fingerprint(), origins)
+        if toggle is not None:
+            plan.toggle = toggle
+            plan.proposed_sources = toggled_sources(read_sources_config(), *toggle)
         with isolated_collection(plan):
             plan.routes, plan.meta, base_prefixes = collect_publication_plan(exclusions)
 
@@ -10115,6 +10167,8 @@ def build_service_apply_preview() -> dict[str, Any]:
     would_delete = sort_prefixes(current_set - final_set)
     unchanged = len(final_set & current_set)
     changed = sum(attributes.get(p, []) != plan.routes[p] for p in final_set & current_set)
+    previous, previous_attrs = read_last_good_snapshot()
+    plan.change = assess_route_change({p: previous_attrs.get(p, []) for p in previous}, plan.routes, MAX_DELTA_PERCENT)
     plan.deadline = time.monotonic() + PREVIEW_TTL
     verify_preview(plan)
     with PREVIEW_LOCK:
@@ -10123,6 +10177,9 @@ def build_service_apply_preview() -> dict[str, Any]:
     return {
         "ok": True,
         "preview_id": plan.key,
+        "change": plan.change,
+        "widest_added": min(would_add, key=lambda p: int(p.split("/")[1]), default=None),
+        "blocked_reason": route_limit_reason(len(final_prefixes)),
         "expires_in_seconds": PREVIEW_TTL,
         "dns": dns_freshness(service_result.get("service_stats", [])),
         "mode": "service_apply_preview",
