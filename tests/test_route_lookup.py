@@ -1,5 +1,6 @@
 import os
 import socket
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,6 +43,61 @@ class RouteLookupTests(unittest.TestCase):
 
     def lookup(self, query: str):
         return self.client.post("/api/routes/lookup", json={"query": query})
+
+    def test_client_dns_rotation_exclusions_and_unknown_resolver(self):
+        self.save_snapshot()
+        root = self.snapshot.parent
+        self.enterContext(patch.object(main, "ROUTE_EXCLUSIONS_FILE", root / "rules.json"))
+        self.enterContext(patch.object(main, "SERVICE_DNS_CACHE_FILE", root / "cache.json"))
+        main.write_json_atomic(main.ROUTE_EXCLUSIONS_FILE, {"version": 1, "active": ["9.9.9.9/32"]})
+        now = main.now_iso()
+        main.write_json_atomic(main.SERVICE_DNS_CACHE_FILE, {"domains": {
+            "api.example.org": {"ips": {"8.8.8.8": {"last_seen": now, "stale_since": now}}}}})
+        query = {"query": "api.example.org", "client_ips": ["1.1.1.1", "8.8.8.8", "9.9.9.9", "8.8.8.8", "::1"]}
+        with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("1.1.1.1", 0))]):
+            data = self.client.post("/api/routes/lookup", json=query).json()
+        self.assertEqual(data["client_ipv6"], ["::1"])
+        one, eight, nine = data["addresses"]
+        self.assertTrue(one["server_answer"])
+        self.assertTrue(one["from_client"])
+        self.assertFalse(eight["server_answer"])
+        self.assertTrue(eight["in_grace"])
+        self.assertFalse(eight["matches"][0]["in_gobgp_rib"])
+        self.assertEqual(nine["exclusion"], "9.9.9.9/32")
+        main.ROUTE_EXCLUSIONS_FILE.write_text("{")
+        with patch("socket.getaddrinfo", side_effect=socket.gaierror()):
+            data = self.client.post("/api/routes/lookup", json=query).json()
+            self.assertIsNone(data["addresses"][0]["server_answer"])
+            self.assertFalse(data["exclusions_known"])
+            query["client_ips"] = ["::1"]
+            data = self.client.post("/api/routes/lookup", json=query).json()
+            self.assertEqual(data["client_ipv6"], ["::1"])
+            self.assertFalse(data["addresses"])
+        for invalid in (["bad"], ["1.1.1.1"] * 17, "8.8.8.8", [1]):
+            query["client_ips"] = invalid
+            self.assertEqual(self.client.post("/api/routes/lookup", json=query).status_code, 400)
+
+    def test_adj_out_is_scoped_to_configured_peer_and_snapshot(self):
+        self.save_snapshot()
+        peers = {"192.0.2.1": 1, "192.0.2.2": 1, "192.0.2.3": 2}
+        self.enterContext(patch.object(main, "gobgp_peer_inventory", return_value=peers))
+        cmd = self.enterContext(patch.object(main, "run_cmd"))
+        def check(peer, prefix="1.1.1.0/24"):
+            return self.client.post("/api/routes/peer", json={"peer": peer, "prefix": prefix})
+        self.assertEqual(self.client.get("/api/routes/peers").json()["peers"], sorted(peers)[:2])
+        for peer in ("192.0.2.3", "192.0.2.4", "--help"):
+            self.assertGreaterEqual(check(peer).status_code, 400)
+        self.assertEqual(check("192.0.2.1", "0.0.0.0/0").status_code, 409)
+        cmd.assert_not_called()
+        cmd.return_value = subprocess.CompletedProcess([], 0, '{"1.1.1.0/24":[{}]}', "")
+        self.assertTrue(check("192.0.2.1").json()["in_adj_out"])
+        self.assertIn("adj-out", cmd.call_args.args[0])
+        cmd.return_value.stdout = "{}"
+        self.assertFalse(check("192.0.2.2").json()["in_adj_out"])
+        cmd.return_value.stdout = "not json"
+        self.assertEqual(check("192.0.2.1").status_code, 503)
+        with patch.object(main, "publication_is_paused", return_value=True):
+            self.assertEqual(check("192.0.2.1").status_code, 409)
 
     def test_ip_uses_longest_match_and_snapshot_attributes(self) -> None:
         self.save_snapshot()

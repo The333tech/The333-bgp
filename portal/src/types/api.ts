@@ -4,6 +4,18 @@ export type ReadyResponse = {
   app: string;
   gobgp_ready: boolean;
   rib_count: number | null;
+  rib_comparison?: {
+    matches: boolean;
+    attributes_checked: boolean;
+    missing_count: number;
+    extra_count: number;
+    changed_count: number;
+    unclassified_count: number;
+    missing: string[];
+    extra: string[];
+    changed: string[];
+  } | null;
+  source_settings_restored?: boolean;
   advertised_count: number;
   last_good_count: number;
   status_ok: boolean;
@@ -221,6 +233,8 @@ export type RouteLookupResponse = {
   checked_at: string;
   dns_error: string | null;
   dns_truncated: boolean;
+  client_ipv6?: string[];
+  exclusions_known?: boolean;
   rib_checked?: boolean;
   rib_error?: string | null;
   publication_mode?: PublicationStatus["mode"];
@@ -228,6 +242,11 @@ export type RouteLookupResponse = {
   addresses: Array<{
     address: string;
     probe_allowed?: boolean;
+    from_client?: boolean;
+    server_answer?: boolean | null;
+    exclusion?: string | null;
+    last_seen?: string | null;
+    in_grace?: boolean;
     origins?: Array<{ kind: "source" | "service"; id: string; title: string }>;
     match_count: number;
     matches: Array<{ prefix: string; communities: string[]; in_gobgp_rib?: boolean | null }>;

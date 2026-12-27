@@ -24,6 +24,10 @@ test("explains longest saved prefix without claiming router state", async ({ pag
         { prefix: "1.1.0.0/16", communities: [], in_gobgp_rib: false },
       ] }],
     } });
+    if (path === "/api/routes/peers") return route.fulfill({ json: { peers: ["192.0.2.1", "192.0.2.2"] } });
+    if (path === "/api/routes/peer") return route.fulfill({ json: {
+      in_adj_out: route.request().postDataJSON().peer === "192.0.2.1", checked_at: new Date().toISOString(),
+    } });
     if (path === "/api/routes/probe") return route.fulfill({ json: {
       ok: true, address: "1.1.1.42", tcp_443_connected: true,
       elapsed_ms: 87, checked_at: "2026-09-29T01:00:01Z", checked_from: "backend_container",
@@ -47,6 +51,13 @@ test("explains longest saved prefix without claiming router state", async ({ pag
   await panel.getByRole("button", { name: "Проверить TCP/443" }).click();
   await expect(panel).toContainText("TCP/443 из Backend доступен (87 мс)");
   await expect(panel).toContainText("Успех не доказывает приём маршрута MikroTik или выход LAN-клиента через VPN");
+  await panel.getByText("Выбрать пир").click();
+  await panel.getByText("Проверить отправку").click();
+  await expect(panel).toContainText("есть в исходящей таблице для 192.0.2.1");
+  await panel.getByLabel("Пир GoBGP").selectOption("192.0.2.2");
+  await expect(panel).not.toContainText("таблице для 192.0.2.1");
+  await panel.getByText("Проверить отправку").click();
+  await expect(panel).toContainText("отсутствует в исходящей таблице для 192.0.2.2");
   await page.screenshot({ path: testInfo.outputPath("route-lookup-desktop.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: testInfo.outputPath("route-lookup-mobile.png"), fullPage: true });

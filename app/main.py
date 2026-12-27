@@ -39,6 +39,7 @@ from app.maintenance import ACTIVE_STATUSES, MaintenanceBusy, mutation_lease, re
 from app.route_schedule import RouteSchedule
 from app.update_failures import public_failure
 from app.update_storage import RESERVE as UPDATE_DISK_RESERVE, configured_floor, filesystem_reserve
+from app.rib_evidence import compare_best_paths
 from app.route_policy import assess_route_change, normalize_exclusions, route_plan_sha256, subtract_exclusions
 from app.route_origins import (RouteOrigins, capture_route_origins, captured_origins, exclusion_owners,
                                lookup_origins, origin_collection, read_origins, record_origin)
@@ -4854,7 +4855,7 @@ def record_route_job_stage(stage: str) -> None:
 
 def publication_fingerprint() -> str:
     digest = hashlib.sha256()
-    for path in (ADVERTISED_FILE, ADVERTISED_ROUTE_ATTRIBUTES_FILE, LAST_GOOD_SNAPSHOT_FILE):
+    for path in (ADVERTISED_FILE, ADVERTISED_ROUTE_ATTRIBUTES_FILE, LAST_GOOD_SNAPSHOT_FILE, PUBLICATION_CONTROL_FILE):
         try:
             digest.update(hashlib.sha256(path.read_bytes()).digest())
         except FileNotFoundError:
@@ -5374,18 +5375,16 @@ def safe_file_info(path: Path) -> dict[str, Any]:
         }
 
 
-def gobgp_rib_count() -> int:
+def gobgp_rib_count(*, advertised=None, comparison=None) -> int:
     result = run_cmd(gobgp_cli_args(["global", "rib", "-a", "ipv4"]), timeout=60)
 
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "gobgp rib failed")
 
-    count = 0
-    for line in result.stdout.splitlines():
-        if line.startswith("*>"):
-            count += 1
-
-    return count
+    rows = [line for line in result.stdout.splitlines() if line.startswith("*>")]
+    if comparison is not None and advertised is not None:
+        comparison.update(compare_best_paths(rows, set(advertised), read_route_attributes(), BGP_NEXTHOP, BGP_COMMUNITY))
+    return len(rows)
 
 
 def route_freshness_status(
@@ -5624,6 +5623,7 @@ def api_diagnostics_bundle(_: str = Depends(require_auth)) -> StreamingResponse:
 
 
 def collect_readiness_snapshot():
+    generation = publication_fingerprint()
     advertised_routes = read_lines(ADVERTISED_FILE)
     last_good_routes = read_lines(LAST_GOOD_FILE)
     status_data = read_json(STATUS_FILE, {})
@@ -5644,6 +5644,7 @@ def collect_readiness_snapshot():
     )
 
     rib_count = None
+    comparison = {}
     errors: list[str] = []
 
     if not gobgp_api_ready:
@@ -5663,9 +5664,15 @@ def collect_readiness_snapshot():
 
     try:
         if gobgp_api_ready:
-            rib_count = gobgp_rib_count()
-            if not paused and rib_count != advertised_count:
+            rib_count = gobgp_rib_count(advertised=None if paused else advertised_routes, comparison=comparison)
+            if generation != publication_fingerprint():
+                comparison.clear()
+                rib_count = None
+                errors.append("Публикация изменилась во время сверки. Повторите проверку.")
+            elif not paused and rib_count != advertised_count:
                 errors.append(f"rib_count mismatch: rib={rib_count}, advertised={advertised_count}")
+            elif comparison.get("matches") is False:
+                errors.append("Префиксы или Community в GoBGP отличаются от публикации.")
     except Exception as e:
         log_exception("gobgp rib count failed in readiness check", e)
         errors.append("Не удалось прочитать GoBGP RIB.")
@@ -5678,9 +5685,11 @@ def collect_readiness_snapshot():
         "app": APP_NAME,
         "gobgp_ready": gobgp_api_ready,
         "rib_count": rib_count,
+        "rib_comparison": comparison or None,
         "advertised_count": advertised_count,
         "last_good_count": last_good_count,
         "status_ok": status_ok,
+        "source_settings_restored": status_data.get("mode") == "source_toggle_update_failed" and status_data.get("rolled_back") is True,
         "publication": publication,
         "errors": errors,
         "time": now_iso(),
@@ -5940,7 +5949,9 @@ def set_source_enabled_and_update(
                 "name": name,
                 "enabled_requested": enabled,
                 "rolled_back": restored,
-                "error": e.public_message if isinstance(e, RoutePolicyReviewRequired) else public_error("Источник сохранён обратно: обновление маршрутов не выполнено."),
+                "error": e.public_message if isinstance(e, RoutePolicyReviewRequired) else public_error(
+                    "Настройка источника восстановлена. Проверьте состояние маршрутов." if restored
+                    else "Настройки изменились параллельно. Проверьте источник и состояние маршрутов."),
                 "backup": str(backup_path) if backup_path else None,
                 "time": now_iso(),
             }
@@ -6849,6 +6860,89 @@ async def api_route_probe(request: Request, _: str = Depends(require_auth)) -> J
     }, headers={"Cache-Control": "no-store"})
 
 
+def route_lookup_evidence(domain, clients, addresses, answers):
+    generation = publication_fingerprint()
+    routes, snapshot_at, origins = route_lookup_snapshot()
+    try:
+        state = read_route_exclusions_state()
+        exclusions = [ipaddress.ip_network(value) for value in state["active"]]
+        known = state["pending"] is None
+    except (OSError, RuntimeError):
+        exclusions, known = [], False
+    cache = read_json(SERVICE_DNS_CACHE_FILE, {}) if domain else {}
+    domains = cache.get("domains") if isinstance(cache, dict) else None
+    entries = domains.get(domain) if isinstance(domains, dict) else None
+    ips = entries.get("ips") if isinstance(entries, dict) else None
+    now = time.time()
+    results = []
+    has_matches = False
+    for address in addresses:
+        ip = ipaddress.IPv4Address(address)
+        matches = sorted(
+            ((network, communities) for network, communities in routes if ip in network),
+            key=lambda item: (-item[0].prefixlen, int(item[0].network_address)),
+        )
+        has_matches = has_matches or bool(matches)
+        entry = ips.get(address) if isinstance(ips, dict) else None
+        entry = entry if isinstance(entry, dict) else {}
+        stale = parse_iso_ts(entry.get("stale_since"))
+        results.append({
+            "from_client": address in clients,
+            "server_answer": address in answers if answers is not None else None,
+            "last_seen": entry.get("last_seen") if parse_iso_ts(entry.get("last_seen")) else None,
+            "in_grace": stale is not None and 0 <= now - stale <= SERVICE_DNS_CACHE_GRACE_SECONDS,
+            "exclusion": next((str(net) for net in exclusions if ip in net), None) if known else None,
+            "address": address,
+            "origins": lookup_origins(origins, ip) if matches else [],
+            "probe_allowed": is_public_remote_ip(address),
+            "matches": [{"prefix": str(network), "communities": communities, "in_gobgp_rib": None}
+                        for network, communities in matches[:16]],
+            "match_count": len(matches),
+        })
+    return generation, results, has_matches, snapshot_at, len(routes), origins is not None, known
+
+
+def lookup_peer_choices():
+    try:
+        return sorted(ip for ip, admin in gobgp_peer_inventory().items() if admin == 1)
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired, KeyError, TypeError) as exc:
+        raise HTTPException(503, "Не удалось получить список пиров GoBGP.") from exc
+
+
+@app.get("/api/routes/peers")
+def api_route_peers(_: str = Depends(require_auth)) -> JSONResponse:
+    return JSONResponse({"peers": lookup_peer_choices()}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/routes/peer")
+def api_route_peer(payload: dict, _: str = Depends(require_auth)) -> JSONResponse:
+    peer, prefix = payload.get("peer"), payload.get("prefix")
+    if not isinstance(peer, str) or not isinstance(prefix, str):
+        raise HTTPException(400, "Выберите пир и сеть.")
+    generation = publication_fingerprint()
+    if publication_is_paused() or peer not in lookup_peer_choices():
+        raise HTTPException(409, "Публикация остановлена или пир не включён.")
+    routes, _, _ = route_lookup_snapshot()
+    if not any(prefix == str(network) for network, _ in routes):
+        raise HTTPException(409, "Сеть отсутствует в текущем снимке. Повторите поиск.")
+    try:
+        result = run_cmd(gobgp_cli_args(["-j", "neighbor", peer, "adj-out", prefix, "-a", "ipv4"]), timeout=10)
+        if result.returncode or len(result.stdout) > 1024 * 1024:
+            raise ValueError
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict) or set(data) - {prefix}:
+            raise ValueError
+        paths = data.get(prefix, [])
+        if not isinstance(paths, list) or not all(isinstance(item, dict) for item in paths):
+            raise ValueError
+    except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise HTTPException(503, "Нет данных Adj-RIB-Out. Проверьте сессию выбранного пира.") from exc
+    if generation != publication_fingerprint():
+        raise HTTPException(409, "Публикация изменилась. Повторите поиск.")
+    return JSONResponse({"peer": peer, "prefix": prefix, "in_adj_out": bool(paths), "checked_at": now_iso()},
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/routes/lookup")
 async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
     try:
@@ -6861,8 +6955,17 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
     if not query or len(query) > 253:
         raise HTTPException(status_code=400, detail="Введите адрес IPv4 или полное имя домена.")
     kind, normalized = route_lookup_host(query)
-    routes, snapshot_at, origins = route_lookup_snapshot()
-
+    values = payload.get("client_ips", [])
+    if not isinstance(values, list) or len(values) > 16 or (kind != "domain" and values):
+        raise HTTPException(400, "Для домена можно указать до 16 IP-адресов клиента.")
+    try:
+        if any(not isinstance(value, str) or "%" in value for value in values):
+            raise ValueError
+        clients = list(dict.fromkeys(ipaddress.ip_address(value.strip()) for value in values))
+    except ValueError as exc:
+        raise HTTPException(400, "Проверьте IP-адреса клиента. Укажите адреса без маски и порта.") from exc
+    client_v4 = [str(ip) for ip in clients if ip.version == 4]
+    resolved = None
     dns_error = None
     dns_truncated = False
     if kind == "ip":
@@ -6883,23 +6986,10 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
             addresses = []
             dns_error = "DNS не вернул адреса IPv4 или не ответил вовремя."
 
-    results = []
-    has_matches = False
-    for address in addresses:
-        ip = ipaddress.IPv4Address(address)
-        matches = sorted(
-            ((network, communities) for network, communities in routes if ip in network),
-            key=lambda item: (-item[0].prefixlen, int(item[0].network_address)),
-        )
-        has_matches = has_matches or bool(matches)
-        results.append({
-            "address": address,
-            "origins": lookup_origins(origins, ip) if matches else [],
-            "probe_allowed": is_public_remote_ip(address),
-            "matches": [{"prefix": str(network), "communities": communities, "in_gobgp_rib": None}
-                        for network, communities in matches[:16]],
-            "match_count": len(matches),
-        })
+    addresses = list(dict.fromkeys(client_v4 + addresses))
+    generation, results, has_matches, snapshot_at, route_count, origin_available, known = await asyncio.to_thread(
+        route_lookup_evidence, normalized if kind == "domain" else None, client_v4, addresses, resolved if not dns_error else None,
+    )
 
     rib_checked = False
     rib_error = None
@@ -6913,21 +7003,26 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             rib_error = "GoBGP RIB временно недоступен; наличие маршрута не подтверждено."
 
+    mode = read_publication_control()["mode"]
+    if generation != await asyncio.to_thread(publication_fingerprint):
+        raise HTTPException(409, "Публикация изменилась во время поиска. Повторите проверку.")
     return JSONResponse({
         "ok": True,
         "kind": kind,
         "query": query,
         "normalized": normalized,
+        "client_ipv6": [str(ip) for ip in clients if ip.version == 6],
+        "exclusions_known": known,
         "snapshot_updated_at": snapshot_at,
-        "snapshot_route_count": len(routes),
+        "snapshot_route_count": route_count,
         "checked_at": now_iso(),
         "dns_error": dns_error,
         "dns_truncated": dns_truncated,
         "addresses": results,
         "rib_checked": rib_checked,
         "rib_error": rib_error,
-        "publication_mode": read_publication_control()["mode"],
-        "origin_available": origins is not None,
+        "publication_mode": mode,
+        "origin_available": origin_available,
     }, headers={"Cache-Control": "no-store"})
 
 

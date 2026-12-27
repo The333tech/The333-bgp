@@ -95,17 +95,21 @@ export function Dashboard({ data, navigate }: { data: PortalData; navigate: (tar
     "—";
   const publishedCount = ready?.advertised_count;
   const baseUpdateCount = latestEvent?.final_count ?? lastStatus?.prefix_summary?.count;
-  const ribCount = diagnostics?.gobgp_rib_count ?? ready?.rib_count;
+  const ribCount = ready?.rib_count;
+  const comparison = ready?.rib_comparison;
   const lastGoodCount = ready?.last_good_count ?? diagnostics?.last_good_routes_summary?.count;
   const enabledSourceCount = countEnabledSources(data);
   const totalSourceCount = data.sources?.sources.length ?? diagnostics?.sources_count ?? null;
   const bgpReady = bgpAvailable(data);
   const ribKnown = bgpReady === true && publication === "publishing" &&
     typeof publishedCount === "number" && typeof ribCount === "number";
-  const routeMismatch = ribKnown && publishedCount !== ribCount;
-  const ribText = paused ? "пауза" : !ribKnown ? "нет данных" : routeMismatch ? "расхождение" : "синхронно";
+  const routeMismatch = ribKnown && (publishedCount !== ribCount || comparison?.matches === false);
+  const ribText = paused ? "пауза" : !ribKnown ? "нет данных" : routeMismatch ? "расхождение" :
+    comparison?.matches ? "состав совпадает" : "количество совпадает";
   const ribDetail = paused ? "публикация приостановлена" : uncertain ? "пауза не подтверждена" :
-    !ribKnown ? "недостаточно данных для сверки" : routeMismatch ? `${publishedCount} / ${ribCount}` : "количество маршрутов совпадает";
+    !ribKnown ? "нет согласованного снимка, повторите сверку" : !routeMismatch ? ribText :
+      comparison ? `нет: ${comparison.missing_count} · лишних: ${comparison.extra_count} · Community: ${comparison.changed_count} · прочих: ${comparison.unclassified_count}` :
+      `опубликовано: ${publishedCount}, в RIB: ${ribCount}`;
   const serviceRoutes = servicesCache ?? lastStatus?.meta?.service_routes;
   const serviceStats = servicesRuntimeStats.length > 0 ? servicesRuntimeStats : serviceRoutes?.service_stats ?? [];
   const moduleRoutesCount = serviceRoutes?.final_count;
@@ -132,7 +136,10 @@ export function Dashboard({ data, navigate }: { data: PortalData; navigate: (tar
     ? serviceCatalog.length || servicesCache?.services_count || 0
     : serviceRoutes?.services_count ?? (serviceStats.length || "—");
   const backendOk = ready !== null || diagnostics?.ok === true;
-  const lastUpdateOk = latestEvent ? latestEvent.ok : lastStatus?.ok;
+  const lastUpdateOk = ready && !ready.unconfigured ? ready.status_ok : latestEvent ? latestEvent.ok : lastStatus?.ok;
+  const lastError = ready?.source_settings_restored ? "Настройки источника восстановлены. " +
+    (lastStatus?.error || "Проверьте действующий набор в RIB.") :
+    (lastStatus?.ok === false && lastStatus.error) || latestEvent?.error || "есть ошибка обновления";
   const disk = data.serverResources?.disk;
   const diskTone: DashboardStatusItem["tone"] =
     disk?.pressure === "critical" ? "bad" : disk?.pressure === "warning" ? "warn" : "ok";
@@ -142,7 +149,7 @@ export function Dashboard({ data, navigate }: { data: PortalData; navigate: (tar
       detail: backendOk
         ? ready?.unconfigured
           ? "готов к первичной настройке"
-          : "отвечает штатно"
+          : ready?.ready === false ? "отвечает, проверка готовности не пройдена" : "отвечает штатно"
         : "нет актуального ответа API",
       tone: backendOk ? "ok" : "warn",
       help: backendOk ? undefined : `Backend API:
@@ -188,22 +195,28 @@ advertised_count=${routeValue(publishedCount)}
 rib_count=${routeValue(ribCount)}
 
 Что не так:
-Количество маршрутов, которые портал считает опубликованными, не совпадает с тем, что реально лежит в GoBGP RIB.
+${ribDetail}. Сверка: ${formatDate(ready?.time)}
+${comparison ? [comparison.missing.length && "Отсутствуют: " + comparison.missing.join(", "),
+    comparison.extra.length && "Лишние: " + comparison.extra.join(", "),
+    comparison.changed.length && "Другие Community: " + comparison.changed.join(", "),
+    "Показано до 10 сетей каждого вида."].filter(Boolean).join("\n") : ""}
 
 Что проверить:
 1. Последнее применение маршрутов.
 2. Логи GoBGP.
-3. Файлы advertised_prefixes.txt и текущий RIB.` : undefined
+3. Файлы advertised_prefixes.txt и текущий RIB.` : ribKnown ?
+        `Сверка: ${formatDate(ready?.time)}. ${comparison?.attributes_checked ? "Проверены префиксы и Community." :
+          comparison ? "Проверены префиксы. Полных данных о Community нет." : "Сравнены только счётчики."} Приём на роутере не проверялся.` : undefined
     },
     {
       label: "Последнее обновление",
-      detail: lastUpdateOk === false ? (latestEvent?.error ?? lastStatus?.error ?? "есть ошибка обновления") : lastUpdateOk === true ? "последний запуск без ошибки" : "нет данных о последнем запуске",
+      detail: lastUpdateOk === false ? lastError : lastUpdateOk === true ? "последний запуск без ошибки" : "нет данных о последнем запуске",
       tone: statusClass(lastUpdateOk),
       help: lastUpdateOk === false ? `Последнее обновление:
 Источник данных: update_history.jsonl / status.json
 trigger=${latestEvent?.trigger ?? "нет данных"}
 time=${formatDate(latestEvent?.time ?? lastStatus?.updated_at ?? lastStatus?.time)}
-error=${latestEvent?.error ?? lastStatus?.error ?? "ошибка не указана"}
+error=${lastError}
 
 Что проверить:
 1. Предпроверку источников.
@@ -368,7 +381,7 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
       key: "rib",
       tone: !ribKnown ? "warn" : routeMismatch ? "bad" : "ok",
       text: `RIB: ${ribText}`,
-      help: routeMismatch ? ribStatusHelp : undefined
+      help: ribStatusHelp
     },
     {
       key: "attention",
@@ -438,8 +451,8 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
               tone: bgpReady === false || routeMismatch ? "bad" : paused || uncertain ? "warn" : !ribKnown ? "unknown" : "ok",
               detail: bgpReady === false ? "GoBGP недоступен." : paused ? "Публикация остановлена." :
                 uncertain ? "Остановка пиров не подтверждена. Проверьте состояние BGP." :
-                routeMismatch ? `Число маршрутов в таблице не совпадает с опубликованным: ${publishedCount}.` :
-                !ribKnown ? "Недостаточно данных для сверки." : "Количество маршрутов в таблице совпадает с опубликованным набором.",
+                routeMismatch ? `Расхождение: ${ribDetail}.` :
+                !ribKnown ? "Недостаточно данных для сверки." : `Сверка: ${formatDate(ready?.time)} · ${ribText}.`,
               target: "routes", link: "К маршрутам" },
             { kind: "router", title: "Пиры BGP", value: paused ? "Пауза" : uncertain ? "Не подтверждено" : peer.label.replace(/^пиры: /, ""),
               tone: uncertain ? "bad" : paused ? "warn" : bgpReady === false ? "bad" :
