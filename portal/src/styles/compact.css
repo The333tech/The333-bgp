@@ -222,6 +222,21 @@
   flex: 0 0 auto;
 }
 
+.storage-review {
+  overflow-wrap: anywhere;
+}
+.storage-review .panel-title { flex-wrap: wrap; gap: 10px; }
+.storage-review dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 14px;
+}
+.storage-review dd { margin: 4px 0 0; font-weight: 700; }
+.storage-review :is(dt, p, li) { color: var(--text-2); font-size: 13px; line-height: 1.6; }
+.storage-review summary { cursor: pointer; font-size: 14px; }
+.storage-review ul { max-height: 35vh; overflow-y: auto; padding-left: 18px; }
+.storage-review li + li { margin-top: 6px; }
+
 .updates-page {
   display: grid;
   gap: 18px;

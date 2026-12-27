@@ -161,7 +161,7 @@ test("source preview distinguishes blocked, cached and fresh lists", async ({ pa
     state = mode;
     await page.locator(".source-preview-button").click();
     await expect(modal.locator(".pill")).toHaveText(label);
-    await expect(modal.getByRole("button", { name: "Включить и применить" })).toBeEnabled({ enabled: mode !== "failed" });
+    await expect(modal.getByRole("button", { name: "Рассчитать включение" })).toBeEnabled({ enabled: mode !== "failed" });
     if (mode !== "fresh") await expect(modal).toContainText(mode === "failed" ? "Сбой DNS" : "Возраст: 12 мин.");
     if (mode === "fresh") {
       await expect(modal).toContainText("уже покрыты");
@@ -170,6 +170,28 @@ test("source preview distinguishes blocked, cached and fresh lists", async ({ pa
     }
     await modal.locator(".timezone-actions .ghost-button").click();
   }
+  const commits: unknown[] = [];
+  await context.route("**/backend/api/sources/toggle-preview", route => route.fulfill({ json: {
+    ok: true, preview_id: "review", current_advertised: { count: 100 }, final: { count: 101 }, expires_in_seconds: 300,
+    change: { requires_approval: true, coverage_added_addresses: 65536, coverage_removed_addresses: 0,
+      reasons: ["coverage_added"], candidate_sha256: "f".repeat(64) },
+    widest_added: "8.8.0.0/16", diff_vs_current_advertised: {
+      add_count: 1, delete_count: 0, add_first_50: ["8.8.0.0/16"], delete_first_50: [],
+    },
+  } }));
+  await context.route("**/backend/api/sources/set-enabled-update", route => {
+    commits.push(route.request().postDataJSON());
+    return route.fulfill({ json: { update: { apply: { advertised_count: 101, added: 1, deleted: 0 } } } });
+  });
+  await page.locator(".source-preview-button").click();
+  await modal.getByText("Рассчитать включение").click();
+  const confirm = page.getByRole("dialog", { name: "Изменение источника" });
+  await expect(confirm).toContainText("расширение охвата");
+  await expect(confirm).toContainText("8.8.0.0/16");
+  expect(commits).toHaveLength(0);
+  await confirm.getByText("Подтвердить большое изменение").click();
+  await expect(confirm).toBeHidden();
+  expect(commits).toEqual([{ name: "feed", enabled: true, preview_id: "review", approve_sha256: "f".repeat(64) }]);
 });
 
 test("structured readiness 503 preserves independent status and route failure", async ({ page, context }) => {
@@ -178,7 +200,7 @@ test("structured readiness 503 preserves independent status and route failure", 
   const facts = page.getByLabel("Ключевые показатели дашборда");
   await expect(facts).toContainText("Backend: работает");
   await expect(facts).toContainText("BGP: пиры: нет данных");
-  await expect(facts).toContainText("RIB: синхронно");
+  await expect(facts).toContainText("RIB: количество совпадает");
   await expect(page.locator(".ops-status-card")).toContainText("Сбор маршрутов не выполнен.");
   await expect(page.locator(".ops-status-card")).not.toContainText("нет данных по sources.json");
   await expect(page.locator(".ops-status-card")).toContainText("свободно");
@@ -186,6 +208,28 @@ test("structured readiness 503 preserves independent status and route failure", 
   await page.getByRole("button", { name: "Подключения", exact: true }).click();
   await expect(page.locator(".compact-summary-grid")).toContainText("пиры: нет данных");
   await expect(page.locator(".compact-summary-grid")).toContainText("42");
+});
+
+test("equal counts do not imply matching prefixes; a rejected toggle keeps the API online", async ({ page, context }) => {
+  await degradedFixture(context, { readinessStatus: 503, diagnosticsStatus: 200 });
+  let matches = false;
+  await context.route("**/backend/ready", route => route.fulfill({ status: 503, json: {
+    ready: false, gobgp_ready: true, source_settings_restored: true, status_ok: false,
+    app: "The333-BGP", rib_count: 42, advertised_count: 42, last_good_count: 42,
+    errors: ["last status is not ok"], time: new Date().toISOString(),
+    rib_comparison: { matches, attributes_checked: true, missing_count: matches ? 0 : 1,
+      extra_count: matches ? 0 : 1, missing: matches ? [] : ["1.1.1.0/24"], extra: matches ? [] : ["8.8.8.0/24"],
+      changed_count: 0, unclassified_count: 0, changed: [] },
+  } }));
+  await page.goto("/");
+  const facts = page.getByLabel("Ключевые показатели дашборда");
+  await expect(facts).toContainText("RIB: расхождение");
+  await expect(facts).toContainText("Backend: работает");
+  await expect(page.getByLabel("Результат сбора")).toContainText("Настройки источника восстановлены");
+  matches = true;
+  await page.reload();
+  await expect(facts).toContainText("RIB: состав совпадает");
+  await expect(page.getByLabel("Результат сбора")).toContainText("Сбор маршрутов не выполнен");
 });
 
 test("dashboard status hints fit their labels and wrap as whole items", async ({ page, context }, testInfo) => {

@@ -997,7 +997,7 @@ download_manifest_file() {
   fi
   # Only the final HTTP response counts. Do not log Location or signed URLs.
   result="$(awk '
-    /^HTTP\// { status=$2; limited=0 }
+    /^HTTP\// { sub(/\r$/, ""); status=$2; limited=0 }
     tolower($1)=="x-ratelimit-remaining:" && $2 ~ /^0\r?$/ { limited=1 }
     tolower($1)=="retry-after:" && NF>1 { limited=1 }
     END {
@@ -1175,7 +1175,7 @@ write_env() {
   update_url="${PRODUCT_UPDATE_MANIFEST_URL:-https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=20}"
   host_updater_token="${HOST_UPDATER_TOKEN:-$(make_token)}"
   product_version="$(tr -d '[:space:]' < "${PROJECT_DIR}/VERSION" 2>/dev/null || true)"
-  product_version="${product_version:-0.97b}"
+  product_version="${product_version:-0.98b}"
   image_mode="$(runtime_image_mode)"
   RESOLVED_GOBGP_IMAGE=""
   RESOLVED_BACKEND_IMAGE=""
@@ -1411,7 +1411,7 @@ ensure_env_defaults() {
 
   local product_version update_url backup_env
   product_version="$(tr -d '[:space:]' < "${PROJECT_DIR}/VERSION" 2>/dev/null || true)"
-  product_version="${product_version:-0.97b}"
+  product_version="${product_version:-0.98b}"
   update_url="${PRODUCT_UPDATE_MANIFEST_URL:-$(awk -F= '$1 == "PRODUCT_UPDATE_MANIFEST_URL" {print $2; exit}' "${PROJECT_DIR}/.env" | tr -d '[:space:]')}"
   update_url="${update_url:-https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=20}"
 

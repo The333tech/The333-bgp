@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +18,17 @@ def write_json(path: Path, payload: object) -> None:
 
 
 class ServiceCatalogMigrationTests(unittest.TestCase):
+    def test_backup_is_unique_even_with_the_same_clock_and_atomic_on_failure(self):
+        write_json(self.user, {"services": []})
+        with patch.object(main, "datetime") as clock, ThreadPoolExecutor(max_workers=4) as executor:
+            clock.now.return_value.strftime.return_value = "20261201-010203"
+            files = list(executor.map(lambda _: main.backup_service_catalog_file(), range(4)))
+        self.assertEqual(len(set(files)), 4)
+        self.assertTrue(all(path.read_bytes() == self.user.read_bytes() for path in files))
+        with patch.object(main.os, "fsync", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            main.backup_service_catalog_file()
+        self.assertEqual(set(self.backups.iterdir()), set(files))
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)

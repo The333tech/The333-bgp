@@ -65,7 +65,7 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
     async def test_slow_rib_is_shared_without_blocking_or_caching(self):
         started, release = threading.Event(), threading.Event()
 
-        def slow():
+        def slow(**_):
             started.set()
             if not release.wait(3):
                 raise TimeoutError

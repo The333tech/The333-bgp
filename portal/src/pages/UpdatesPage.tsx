@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { motion } from "motion/react";
+import type { AuthState } from "../api/client";
+import { StorageMaintenance } from "../components/StorageMaintenance";
 import type { ProductUpdatesResponse, ProductUpdateVersion } from "../components/useProductUpdates";
 import {
   PRODUCT_VERSION,
@@ -9,7 +11,8 @@ import {
   currentUpdateVersions,
 } from "../lib/updates";
 
-export function UpdatesPage({ updates, checking, error, onRefresh, onStart }: {
+export function UpdatesPage({ auth, updates, checking, error, onRefresh, onStart }: {
+  auth: AuthState;
   updates: ProductUpdatesResponse | null;
   checking: boolean;
   error: string | null;
@@ -179,6 +182,7 @@ export function UpdatesPage({ updates, checking, error, onRefresh, onStart }: {
 
         </section>
       </div>
+      <StorageMaintenance auth={auth} busy={busy} onBusy={setBusy} enabled={updateEnabled} />
     </motion.div>
   );
 }

@@ -91,6 +91,86 @@ class StorageRetentionTests(unittest.TestCase):
         return [self.snapshot("1.0", "1.1", 1), self.snapshot("1.1", "1.2", 2),
                 self.snapshot("1.2", "1.3", 3)]
 
+    def test_verified_rollback_needs_exact_operation_and_newer_successes(self):
+        self.three_updates()
+        archive = self.archive("1.3", 4)
+        operation = {"request_id": "a" * 32, "version": "1.4", "previous_version": "1.3",
+                     "status": "running", "stage": "backup", "mutated": False}
+        self.retention.capture(archive, "1.4", operation)
+        rollback = dict(operation, stage="rolled_back", mutated=True)
+        for invalid in [operation, dict(rollback, request_id="f" * 32), dict(rollback, version="1.5")]:
+            with self.assertRaises(StorageError):
+                self.retention.rolled_back(archive, invalid)
+        self.docker.install("1.4")
+        with self.assertRaises(StorageError):
+            self.retention.rolled_back(archive, rollback)
+        self.docker.install("1.3")
+        self.retention.rolled_back(archive, rollback)
+        self.assertIn(archive.name, self.retention.plan()["protected"])
+        self.snapshot("1.3", "1.4", 5)
+        self.assertIn(archive.name, self.retention.plan()["protected"])
+        self.snapshot("1.4", "1.5", 6)
+        self.assertIn(archive.name, [item["name"] for item in self.retention.plan()["files"]])
+        legacy = self.snapshot("1.5", "1.6", 7, complete=False)
+        with self.assertRaises(StorageError):
+            self.retention.rolled_back(legacy, dict(rollback, previous_version="1.5", version="1.6"))
+        self.assertIn(legacy.name, self.retention.plan()["protected"])
+
+    def test_linked_completion_must_match_the_active_ready_operation(self):
+        self.three_updates()
+        archive = self.archive("1.3", 4)
+        operation = {"request_id": "b" * 32, "version": "1.4", "previous_version": "1.3",
+                     "status": "running", "stage": "backup", "mutated": False}
+        self.retention.capture(archive, "1.4", operation)
+        (self.project / "VERSION").write_text("1.4")
+        self.docker.install("1.4")
+        for invalid in [None, operation, dict(operation, stage="readiness", mutated=True, request_id="c" * 32)]:
+            with self.assertRaises(StorageError):
+                self.retention.complete(archive, invalid)
+        self.retention.complete(archive, dict(operation, stage="readiness", mutated=True))
+        self.assertEqual(self.retention.plan()["protection"][archive.name], "succeeded")
+
+    def test_portal_preview_hides_paths_and_requires_exact_confirmation(self):
+        from app.storage_retention import portal_storage
+        archives = self.three_updates()
+        (self.project / "backups" / "private-note").write_text("only for owner")
+        with patch("app.storage_retention.Docker", return_value=self.docker):
+            before = list(self.project.rglob("*"))
+            preview = portal_storage(self.project)
+            self.assertEqual(before, list(self.project.rglob("*")))
+            self.assertNotIn("private-note", json.dumps(preview))
+            self.assertNotIn(str(self.project), json.dumps(preview))
+            self.assertEqual(preview["archives"], [archives[0].name])
+            self.assertEqual(len(preview["protected"]), 2)
+            self.assertEqual(len(preview["images"]), 3)
+            self.docker.used.add(self.docker.images["the333-bgp-portal:1.0"]["id"])
+            with self.assertRaises(StorageError):
+                portal_storage(self.project, preview["plan_id"])
+            self.assertFalse(self.docker.removed)
+            self.assertTrue(archives[0].exists())
+            preview = portal_storage(self.project)
+            result = portal_storage(self.project, preview["plan_id"])
+            self.assertEqual(result["removed_archives"], 1)
+            self.assertEqual(result["removed_images"], 2)
+            self.assertTrue((self.project / "backups" / "private-note").is_file())
+            self.assertTrue(all(item.exists() for item in archives[1:]))
+            with self.assertRaises(StorageError):
+                portal_storage(self.project, preview["plan_id"])
+
+    def test_portal_obeys_host_retention_and_does_not_remove_unmanaged_archives(self):
+        from app.storage_retention import portal_storage
+        self.three_updates()
+        self.archive("1.0", 8)
+        with patch("app.storage_retention.Docker", return_value=self.docker):
+            (self.project / ".env").write_text("UPDATE_BACKUP_RETENTION=3\n")
+            preview = portal_storage(self.project)
+            self.assertEqual(preview["unmanaged_archives"]["count"], 1)
+            self.assertFalse(preview["archives"])
+            self.assertIsNone(preview["plan_id"])
+            (self.project / ".env").write_text("UPDATE_BACKUP_RETENTION=3\nUPDATE_BACKUP_RETENTION=2\n")
+            with self.assertRaises(StorageError):
+                portal_storage(self.project)
+
     def test_preview_is_read_only_and_keeps_two_previous_versions(self):
         archives = self.three_updates()
         before = {p: p.read_bytes() for p in self.retention.records.iterdir()}

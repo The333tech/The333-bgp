@@ -481,7 +481,7 @@ export default function App() {
     if (activePage === "history") return <HistoryPage data={data} />;
     if (activePage === "updates") {
       if (!auth) return null;
-      return <UpdatesPage updates={availableUpdates.updates} checking={availableUpdates.checking}
+      return <UpdatesPage auth={auth} updates={availableUpdates.updates} checking={availableUpdates.checking}
         error={availableUpdates.error} onRefresh={availableUpdates.refresh} onStart={productUpdate.start} />;
     }
 

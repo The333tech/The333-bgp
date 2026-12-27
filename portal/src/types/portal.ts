@@ -288,6 +288,7 @@ export type RouteExclusionsPreview = {
     coverage_added_addresses: number;
     coverage_removed_addresses: number;
     requires_approval: boolean;
+    reasons?: string[];
   };
 };
 
@@ -385,6 +386,9 @@ export type ServiceResolveResponse = {
 
 export type ServiceApplyPreviewResponse = {
   ok: boolean;
+  change?: RouteExclusionsPreview["change"];
+  widest_added?: string | null;
+  blocked_reason?: string | null;
   preview_id: string;
   expires_in_seconds: number;
   dns?: { fresh: number; retained: number; fallback_domains: number; grace_seconds: number };

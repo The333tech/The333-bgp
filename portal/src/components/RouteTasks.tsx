@@ -165,8 +165,19 @@ export function ModuleJobResult({ job }: { job: PortalJob }) {
   );
 }
 
+export function reviewPayload(preview: ServiceApplyPreviewResponse) {
+  return {
+    preview_id: preview.preview_id,
+    ...(preview.change?.requires_approval ? { approve_sha256: preview.change.candidate_sha256 } : {})
+  };
+}
+
 export function ModulePreview({ preview }: { preview: ServiceApplyPreviewResponse }) {
   const diff = preview.diff_vs_current_advertised;
+  const change = preview.change;
+  const reasons = change?.reasons?.map(reason => ({
+    prefix_churn: "смена сетей или Community", coverage_added: "расширение охвата", coverage_removed: "сокращение охвата"
+  }[reason] ?? "изменение охвата")).join(", ");
   const added = diff.add_count;
   const removed = diff.delete_count;
   const large = added > 50 || removed > 20;
@@ -199,7 +210,13 @@ export function ModulePreview({ preview }: { preview: ServiceApplyPreviewRespons
         <span>DNS: {formatCount(preview.dns.fresh)} свежих IP · временно сохранено: {formatCount(preview.dns.retained)}</span>
         {!!preview.dns.fallback_domains && <span className="task-warning">Без свежего ответа: {preview.dns.fallback_domains} дом.</span>}
       </div>}
-      {large && <span className="task-warning">Много изменений. Проверьте выбранные модули и префиксы перед применением.</span>}
+      {change && <div className="task-line">
+        <span>Охват IPv4: +{formatCount(change.coverage_added_addresses)} / −{formatCount(change.coverage_removed_addresses)} адресов</span>
+        {preview.widest_added && <span>Самая широкая новая сеть: {preview.widest_added}</span>}
+      </div>}
+      {preview.blocked_reason ? <strong className="task-warning" role="alert">{preview.blocked_reason}</strong>
+        : change?.requires_approval ? <strong className="task-warning" role="alert">Значительное изменение: {reasons || "проверьте охват"}. Перед применением будет создана резервная копия.</strong>
+        : large && <span className="task-warning">Много изменений. Проверьте выбранные модули и префиксы перед применением.</span>}
       <details className="task-disclosure">
         <summary><IconChevronRight size={15}/>Состав расчёта{added + removed > 0 ? " и изменения маршрутов" : ""}</summary>
         <div className="task-figures">

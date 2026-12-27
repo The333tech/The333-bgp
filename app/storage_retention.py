@@ -189,7 +189,9 @@ class Retention:
             record = json.loads(path.read_text(encoding="utf-8"))
             if (not isinstance(record, dict) or record.get("schema") != 1
                     or record.get("project") != str(self.project)
-                    or record.get("status") not in {"pending", "succeeded", "retired"}
+                    or record.get("status") not in {"pending", "succeeded", "rolled_back", "retired"}
+                    or (("operation_id" in record or record["status"] == "rolled_back")
+                        and not re.fullmatch(r"[a-f0-9]{32}", str(record.get("operation_id", ""))))
                     or not isinstance(record.get("archive"), str)
                     or not ARCHIVE_RE.fullmatch(record["archive"])
                     or path.name != record["archive"] + ".json"
@@ -211,9 +213,12 @@ class Retention:
             records.append(record)
         if len({r["generation"] for r in records}) != len(records):
             raise StorageError("duplicate snapshot generation; cleanup disabled")
+        operations = [r["operation_id"] for r in records if "operation_id" in r]
+        if len(set(operations)) != len(operations):
+            raise StorageError("ambiguous update snapshots; cleanup disabled")
         return records
 
-    def capture(self, archive: Path, target_version: str) -> None:
+    def capture(self, archive: Path, target_version: str, operation: dict | None = None) -> None:
         if archive != self.archive_path(archive.name) or not VERSION_RE.fullmatch(target_version):
             raise StorageError("snapshot path or target version is invalid")
         if (self.records / (archive.name + ".json")).exists():
@@ -225,18 +230,51 @@ class Retention:
         info = self.docker.info()
         if not info.get("id"):
             raise StorageError("Docker daemon identity is unknown")
-        generation = max((r["generation"] for r in self.read_records()), default=0) + 1
-        self.write_record({"schema": 1, "project": str(self.project), "archive": archive.name, "generation": generation,
+        records = self.read_records()
+        generation = max((r["generation"] for r in records), default=0) + 1
+        link = {}
+        if operation is not None:
+            request_id = operation.get("request_id")
+            if (operation.get("status") != "running" or operation.get("stage") != "backup"
+                    or operation.get("previous_version") != version or operation.get("version") != target_version
+                    or not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id)
+                    or any(r.get("operation_id") == request_id for r in records)):
+                raise StorageError("update does not match the new snapshot")
+            link["operation_id"] = request_id
+        self.write_record({**link, "schema": 1, "project": str(self.project), "archive": archive.name, "generation": generation,
                            "sha256": digest, "version": version, "target_version": target_version,
                            "created_at": datetime.now(timezone.utc).isoformat(), "status": "pending",
                            "daemon": info["id"], "images": self.docker.current_images(self.project)})
 
-    def complete(self, archive: Path) -> None:
+    def pending(self, archive: Path, operation: dict | None) -> dict:
         if archive != self.archive_path(archive.name):
             raise StorageError("snapshot path is outside this installation")
         record = next((r for r in self.read_records() if r["archive"] == archive.name), None)
         if record is None or record["status"] != "pending":
             raise StorageError("pending snapshot is missing")
+        if "operation_id" in record and (
+                not operation or record["operation_id"] != operation.get("request_id")
+                or operation.get("status") != "running" or not operation.get("mutated")
+                or operation.get("previous_version") != record["version"]
+                or operation.get("version") != record["target_version"]):
+            raise StorageError("snapshot operation does not match")
+        return record
+
+    def rolled_back(self, archive: Path, operation: dict) -> None:
+        record = self.pending(archive, operation)
+        if ("operation_id" not in record or operation.get("stage") != "rolled_back"
+                or (self.project / "VERSION").read_text().strip() != record["version"]):
+            raise StorageError("rollback is not confirmed")
+        self.verify_snapshot(record)
+        if self.docker.current_images(self.project) != record["images"]:
+            raise StorageError("rollback images differ; snapshot remains protected")
+        record["status"] = "rolled_back"
+        self.write_record(record)
+
+    def complete(self, archive: Path, operation: dict | None = None) -> None:
+        record = self.pending(archive, operation)
+        if "operation_id" in record and operation.get("stage") != "readiness":
+            raise StorageError("update readiness was not verified")
         if (self.project / "VERSION").read_text().strip() != record["target_version"]:
             raise StorageError("installed version differs from the update target")
         self.verify_snapshot(record)
@@ -264,7 +302,10 @@ class Retention:
         used = self.docker.used_images()
         succeeded = sorted((r for r in records if r["status"] == "succeeded"),
                            key=lambda r: r["generation"], reverse=True)
-        protected = succeeded[:self.keep] + [r for r in records if r["status"] == "pending"]
+        # A rollback is not a successful upgrade. Only newer verified updates can age it out.
+        cutoff = succeeded[self.keep - 1]["generation"] if len(succeeded) >= self.keep else 0
+        protected = succeeded[:self.keep] + [r for r in records if r["status"] == "pending"
+                                            or (r["status"] == "rolled_back" and r["generation"] > cutoff)]
         blockers = []
         if info.get("driver") in LAZY_SNAPSHOTTERS:
             blockers.append("Очистка отключена: полное локальное наличие слоёв lazy-snapshotter не подтверждено.")
@@ -325,6 +366,7 @@ class Retention:
             if stat.S_ISREG(info.st_mode):
                 archive_sizes.append(info.st_size)
         return {"keep": self.keep, "protected": sorted(protected_names), "files": [] if blockers else files,
+                "protection": {r["archive"]: r["status"] for r in protected},
                 "images": [] if blockers else sorted(images, key=lambda i: i["id"]), "blockers": blockers,
                 "skipped": skipped, "unmanaged": unmanaged,
                 "unmanaged_archives": {"count": len(archive_sizes), "logical_bytes": sum(archive_sizes)},
@@ -380,6 +422,61 @@ def filesystem_space(path: Path) -> dict:
         return {"device": path.stat().st_dev, "total_bytes": usage.total, "free_bytes": usage.free}
     except OSError:
         return {"error": "файловая система недоступна для измерения"}
+
+
+def portal_retention(project: Path) -> Retention:
+    # Read only this value. Never execute .env or guess a lower retention on parse errors.
+    path = project / ".env"
+    if path.is_symlink() or not path.is_file():
+        raise StorageError("project settings are unavailable")
+    values = []
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if not re.match(r"^\s*(?:export\s+)?UPDATE_BACKUP_RETENTION\b", line):
+            continue
+        match = re.fullmatch(r'\s*(?:export\s+)?UPDATE_BACKUP_RETENTION\s*=\s*([0-9]+)\s*(?:#.*)?', line)
+        if not match or values:
+            raise StorageError("uncertain update backup retention")
+        values.append(int(match[1]))
+    return Retention(project, Docker(), values[0] if values else 2)
+
+
+def cleanup_id(plan: dict) -> str | None:
+    if plan["blockers"] or not (plan["files"] or plan["images"]):
+        return None
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def portal_storage(project: Path, plan_id: str | None = None) -> dict:
+    if plan_id is not None:
+        # Only the host controls paths, retention and references. No caller-supplied targets.
+        with operation_lock(project):
+            retention = portal_retention(project)
+            plan = retention.plan()
+            if cleanup_id(plan) != plan_id:
+                raise StorageError("cleanup plan changed")
+            result = retention.apply(plan)
+            return {"ok": True, "removed_archives": len(result["removed_archives"]),
+                    "removed_images": len(result["removed_image_references"])}
+
+    if read_state(project / "runtime" / "operations").get("status") in ACTIVE_STATUSES:
+        raise StorageError("update is not complete")
+    retention = portal_retention(project)
+    plan = retention.plan()
+    sizes = {
+        "project": directory_bytes(project, {"backups", "data"}),
+        "data": directory_bytes(project / "data", {"system_backups"}),
+        "updates": directory_bytes(retention.backups),
+        "zip": directory_bytes(project / "data" / "system_backups"),
+    }
+    return {
+        "ok": True, "plan_id": cleanup_id(plan), "keep": plan["keep"],
+        "sizes": {key: value.get("bytes") for key, value in sizes.items()},
+        "free_bytes": filesystem_space(project).get("free_bytes"),
+        "protected": plan["protection"], "unmanaged_archives": plan["unmanaged_archives"],
+        "archive_bytes": plan["archive_bytes"], "archives": [item["name"] for item in plan["files"]],
+        "images": [ref for item in plan["images"] for ref in item["references"]],
+        "blocked": bool(plan["blockers"]), "skipped": len(plan["skipped"]),
+    }
 
 
 def directory_bytes(path: Path, excluded: set[str] | None = None) -> dict:

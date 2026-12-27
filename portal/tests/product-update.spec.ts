@@ -65,6 +65,51 @@ async function start(page: Page) {
   await expect(page.getByRole("dialog")).toBeVisible();
 }
 
+test("storage report requires confirmation, expires on conflict and never submits paths", async ({ page, context }, testInfo) => {
+  const server = await fixture(context);
+  let reports = 0;
+  const requests: unknown[] = [];
+  await context.route("**/backend/api/product/storage", route => {
+    reports++;
+    return route.fulfill({ json: {
+      sizes: { project: 2000, data: 4000, updates: 123000, zip: 15400 }, free_bytes: 420000000,
+      keep: 2, protected: { "backup-new.tar.gz": "pending", "backup-old.tar.gz": "rolled_back" },
+      unmanaged_archives: { count: 1, logical_bytes: 5000 }, archive_bytes: 512,
+      plan_id: reports === 1 ? "f".repeat(64) : null, blocked: reports > 1, skipped: 0,
+      archives: ["before-update.tar.gz"], images: ["ghcr.io/the333tech/the333-bgp-portal@sha256:" + "a".repeat(64)],
+    } });
+  });
+  await context.route("**/backend/api/product/storage/cleanup", route => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ status: 409, json: { detail: "Список изменился." } });
+  });
+  await page.goto("/");
+  await page.getByTitle("Открыть страницу обновлений портала").click();
+  await expect(page.getByText("Проверить место")).toBeVisible();
+  expect(reports).toBe(0);
+  await page.getByText("Проверить место").click();
+  await page.getByText("Под защитой", { exact: false }).click();
+  await expect(page.getByText(/Результат операции не подтверждён/)).toBeVisible();
+  await page.getByText("Посмотреть список").click();
+  const dialog = page.getByRole("dialog", { name: "Очистка хранилища" });
+  await expect(dialog).toContainText("before-update.tar.gz");
+  await expect(dialog).not.toContainText("backup-new.tar.gz");
+  await dialog.getByText("Отмена").click();
+  expect(requests).toHaveLength(0);
+  await page.screenshot({ path: testInfo.outputPath("storage.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByText("Посмотреть список").click();
+  await expect(dialog).toBeVisible();
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+  await dialog.getByText("Удалить по списку").click();
+  await expect(page.getByRole("alert").filter({ hasText: "Список изменился" })).toBeVisible();
+  expect(requests).toEqual([{ plan_id: "f".repeat(64) }]);
+  await page.getByText("Проверить место").click();
+  await expect(page.getByText(/Очистка заблокирована/)).toBeVisible();
+  await expect(page.getByText("Посмотреть список")).toHaveCount(0);
+  expect(server.posts).toBe(0);
+});
+
 test("update picker shows only the latest release of each channel", async ({ page, context }) => {
   await fixture(context);
   await page.goto("/");

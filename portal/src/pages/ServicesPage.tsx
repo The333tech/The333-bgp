@@ -57,7 +57,7 @@ import {
   routeScheduleLabel,
 } from "../lib/format";
 import { InfoTip, HelpButton, IssueBadge } from "../components/ui/Hints";
-import { RouteTaskProgress, jobEventTime, ModuleJobResult, ModulePreview, ModuleDataRow } from "../components/RouteTasks";
+import { RouteTaskProgress, jobEventTime, ModuleJobResult, ModulePreview, ModuleDataRow, reviewPayload } from "../components/RouteTasks";
 import {
   serviceCategoryClass,
   serviceCategoryLabel,
@@ -480,12 +480,12 @@ export function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
     }
   };
 
-  const submitJob = async (action: string, url: string, previewId?: string) => {
+  const submitJob = async (action: string, url: string, preview?: ServiceApplyPreviewResponse) => {
     if (busyAction || awaitingJobs) return;
     setBusyAction(action);
     invalidatePreview();
     try {
-      const result = await apiFetch<JobStartResponse>(url, auth, { method: "POST", body: previewId ? JSON.stringify({ preview_id: previewId }) : undefined, signal: AbortSignal.timeout(15_000) });
+      const result = await apiFetch<JobStartResponse>(url, auth, { method: "POST", body: preview ? JSON.stringify(reviewPayload(preview)) : undefined, signal: AbortSignal.timeout(15_000) });
       accept(result);
     } catch (error) {
       setTaskCenterNotice(makeNotice("bad", error instanceof ApiError
@@ -526,15 +526,19 @@ export function ServicesPage({ auth, data, onOpenAutoUpdate, onRefresh }: {
   const modulesDisabled = applyPreview?.service_routes_enabled === false ||
     String(data.diagnostics?.safe_env?.SERVICE_ROUTES_ENABLED).toLowerCase() === "false";
   const pendingExclusions = schedule?.schedule_state === "exclusions";
-  const applyBlocked = blocked || publication !== "publishing" || !!applyPreviewError || modulesDisabled || pendingExclusions;
+  const applyBlocked = blocked || publication !== "publishing" || !!applyPreviewError || !!applyPreview?.blocked_reason || modulesDisabled || pendingExclusions;
   const applyUpdate = () => {
     if (applyBlocked) return;
     const diff = applyPreview?.diff_vs_current_advertised;
     const estimate = diff
       ? `По предпросмотру: добавить ${diff.add_count}, удалить ${diff.delete_count}. Сменить Community: ${diff.attribute_count ?? 0}. Повторного сбора не будет.`
       : "Изменения не рассчитаны. Собрать свежие данные и применить без предпросмотра?";
-    if (!confirm(`Применить маршруты?\n\n${estimate}`)) return;
-    void submitJob("apply-update", "/api/update/job", applyPreview?.preview_id);
+    const change = applyPreview?.change;
+    const question = change?.requires_approval
+      ? `Подтвердить значительное изменение?\nОхват IPv4: +${formatCount(change.coverage_added_addresses)} / −${formatCount(change.coverage_removed_addresses)} адресов.`
+      : "Применить маршруты?";
+    if (!confirm(`${question}\n\n${estimate}`)) return;
+    void submitJob("apply-update", "/api/update/job", applyPreview ?? undefined);
   };
 
   const cacheKnown = cache?.service_stats != null && cache.ok !== false;

@@ -55,6 +55,44 @@ class HostUpdaterApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 403)
 
+    def test_storage_via_authenticated_backend_never_accepts_arbitrary_targets(self):
+        os.environ.setdefault("WEB_PASSWORD", "unit-test-password")
+        import app.main as main
+        from fastapi.testclient import TestClient
+
+        self.assertEqual(self.client.get("/api/storage").status_code, 403)
+        self.assertEqual(self.client.post("/api/storage/cleanup").status_code, 403)
+        headers = {"x-the333-updater-token": "unit-test-token"}
+        digest = "d" * 64
+        self.assertEqual(self.client.post("/api/storage/cleanup", headers=headers,
+                                          json={"plan_id": digest, "files": []}).status_code, 400)
+        client = TestClient(main.app)
+        self.addCleanup(client.close)
+        route = "/api/product/storage/cleanup"
+        self.assertEqual(client.post(route, json={"plan_id": digest}).status_code, 401)
+        self.enterContext(patch.object(main, "find_auth_session", return_value=("sid", {"csrf_token": "fixture"})))
+        self.enterContext(patch.object(main, "HOST_UPDATER_SOCKET", str(self.socket_path)))
+        self.enterContext(patch.object(main, "HOST_UPDATER_TOKEN", "unit-test-token"))
+        self.enterContext(patch.object(main, "PRODUCT_UPDATE_ENABLED", True))
+        self.enterContext(patch.object(main, "product_update_job_pending", return_value=False))
+        action = self.enterContext(patch.object(updater, "portal_storage", return_value={"ok": True}))
+        self.assertEqual(client.post(route, json={"plan_id": digest}).status_code, 403)
+        client.headers.update({"x-csrf-token": "fixture"})
+        self.assertEqual(client.post(route, json={"plan_id": digest, "images": []}).status_code, 400)
+        with patch.object(main, "product_update_job_pending", return_value=True):
+            self.assertEqual(client.post(route, json={"plan_id": digest}).status_code, 409)
+        with patch.object(main, "PRODUCT_UPDATE_ENABLED", False):
+            self.assertEqual(client.post(route, json={"plan_id": digest}).status_code, 409)
+        action.assert_not_called()
+        self.assertEqual(client.get("/api/product/storage").status_code, 200)
+        action.assert_called_once_with(updater.PROJECT_DIR, None)
+        self.assertEqual(client.post(route, json={"plan_id": digest}).status_code, 200)
+        action.assert_called_with(updater.PROJECT_DIR, digest)
+        action.side_effect = updater.StorageError("private path")
+        response = client.post(route, json={"plan_id": digest})
+        self.assertEqual(response.status_code, 409)
+        self.assertNotIn("private path", response.text)
+
     def test_runtime_status_requires_token_and_returns_allowlisted_payload(self) -> None:
         self.assertEqual(self.client.get("/api/runtime").status_code, 403)
 

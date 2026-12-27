@@ -174,6 +174,55 @@ function RouteSetDropdown({
   );
 }
 
+function PeerCheck({ auth, data }: { auth: AuthState; data: RouteLookupResponse }) {
+  const prefixes = [...new Set(data.addresses.flatMap(row =>
+    row.matches.filter(m => m.in_gobgp_rib).map(m => m.prefix)))];
+  const [peers, setPeers] = useState<string[]>([]);
+  const [peer, setPeer] = useState("");
+  const [prefix, setPrefix] = useState(prefixes[0]);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  if (!prefixes.length || data.publication_mode !== "publishing") return null;
+  const check = async () => {
+    setBusy(true);
+    setMessage("");
+    try {
+      if (!peers.length) {
+        const result = await apiFetch<{ peers: string[] }>("/api/routes/peers", auth);
+        setPeers(result.peers);
+        setPeer(result.peers[0] ?? "");
+        if (!result.peers.length) setMessage("Включённых пиров нет.");
+      } else {
+        const result = await apiFetch<{ in_adj_out: boolean; checked_at: string }>("/api/routes/peer", auth, {
+          method: "POST", body: JSON.stringify({ peer, prefix }),
+        });
+        setMessage(`${formatDate(result.checked_at)} · ${prefix} ${result.in_adj_out ? "есть" : "отсутствует"} в исходящей таблице для ${peer}. Приём на роутере не проверялся.`);
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Проверка недоступна.");
+      setPeers([]);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <div className="route-lookup-probe">
+    {peers.length > 0 && <>
+      <select aria-label="Сеть для проверки" disabled={busy} value={prefix}
+        onChange={event => { setPrefix(event.target.value); setMessage(""); }}>
+        {prefixes.map(net => <option key={net}>{net}</option>)}
+      </select>
+      <select aria-label="Пир GoBGP" disabled={busy} value={peer}
+        onChange={event => { setPeer(event.target.value); setMessage(""); }}>
+        {peers.map(ip => <option key={ip}>{ip}</option>)}
+      </select>
+    </>}
+    <button className="ghost-button" type="button" disabled={busy} onClick={() => void check()}>
+      <IconArrowsExchange size={16} />{busy ? "Запрос к GoBGP..." : peers.length ? "Проверить отправку" : "Выбрать пир"}
+    </button>
+    {message && <span className="route-lookup-probe-result">{message}</span>}
+  </div>;
+}
+
 export function RoutesPage({
   auth,
   runtimeSettings,
@@ -193,6 +242,7 @@ export function RoutesPage({
   const [error, setError] = useState<string | null>(null);
   const [copyStatus, setCopyStatus] = useState<string | null>(null);
   const [lookupQuery, setLookupQuery] = useState("");
+  const [clientIps, setClientIps] = useState("");
   const [lookupData, setLookupData] = useState<RouteLookupResponse | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
@@ -362,7 +412,7 @@ export function RoutesPage({
     try {
       const payload = await apiFetch<RouteLookupResponse>("/api/routes/lookup", auth, {
         method: "POST",
-        body: JSON.stringify({ query: value }),
+        body: JSON.stringify({ query: value, client_ips: clientIps.split(/[\s,;]+/).filter(Boolean) }),
       });
       if (requestId === lookupRequestId.current) setLookupData(payload);
     } catch (err) {
@@ -464,6 +514,17 @@ export function RoutesPage({
               maxLength={253}
             />
           </label>
+          <label className="route-search-field">
+            <input aria-label="IP клиента для домена" placeholder="IP клиента для домена (необязательно)"
+              value={clientIps} maxLength={750} onChange={(event) => {
+                lookupRequestId.current += 1;
+                setClientIps(event.target.value);
+                setLookupData(null);
+                setLookupError(null);
+                setLookupBusy(false);
+                setProbeResults({});
+              }} />
+          </label>
           <button className="primary-button" type="submit" disabled={lookupBusy || !lookupQuery.trim()}>
             {lookupBusy ? "Проверяю..." : "Проверить"}
           </button>
@@ -476,6 +537,10 @@ export function RoutesPage({
               {lookupData.kind === "domain" && <span>DNS на сервере: {formatDate(lookupData.checked_at)}</span>}
             </div>
             {lookupData.dns_error && <div className="action-status-box bad">{lookupData.dns_error}</div>}
+            {!!lookupData.client_ipv6?.length && <p className="route-lookup-caveat">
+              IPv6 клиента: {lookupData.client_ipv6.join(", ")}. Сервис публикует только IPv4, эти адреса не проверялись.
+            </p>}
+            {lookupData.exclusions_known === false && <p className="route-lookup-caveat">Состояние исключений не подтверждено.</p>}
             {lookupData.dns_truncated && <p className="route-lookup-caveat">DNS вернул больше 16 адресов; показаны только первые 16. Остальные могут иметь другой маршрут.</p>}
             {lookupData.rib_error && <div className="action-status-box warn">{lookupData.rib_error}</div>}
             {lookupData.publication_mode && lookupData.publication_mode !== "publishing" && (
@@ -487,17 +552,24 @@ export function RoutesPage({
                   <code>{item.address}</code>
                   <span>{item.match_count ? `${formatCount(item.match_count)} совпадений` : "совпадений нет"}</span>
                 </div>
+                {item.from_client && <strong>IP клиента · {item.server_answer == null ? "ответ DNS сервера неизвестен" :
+                  item.server_answer ? "совпадает с DNS сервера" : "нет в текущем ответе DNS сервера"}</strong>}
+                {!item.from_client && item.server_answer && <span>DNS сервера</span>}
+                {item.exclusion && <p className="route-lookup-caveat">Действует исключение: {item.exclusion}.</p>}
+                {item.last_seen && <p className="route-lookup-caveat">Последний ответ при сборе: {formatDate(item.last_seen)}.
+                  {item.in_grace && " Адрес временно сохранён в кэше при смене ответа или сбое DNS."}</p>}
                 {lookupData.origin_available && item.match_count > 0 && (
                   <p className="route-lookup-caveat">
                     Источники адреса: {(item.origins ?? []).map((origin) =>
                       `${origin.kind === "service" ? "модуль" : "источник"} «${origin.title}»`
                     ).join(", ") || "не определены"}.
+                    {(item.origins?.length ?? 0) > 1 && " Адрес общий для нескольких источников или сервисов."}
                   </p>
                 )}
                 {item.matches.map((match, index) => (
                   <div className="route-lookup-match" key={match.prefix}>
                     <code>{match.prefix}</code>
-                    <span>{index === 0 ? "самый длинный префикс" : "перекрывающий префикс"}</span>
+                    <span>{index === 0 ? "самый длинный префикс" : "перекрывающий префикс"}{!match.prefix.endsWith("/32") && " · охватывает сеть"}</span>
                     {match.communities.length > 0 && <small>Community: {match.communities.join(", ")}</small>}
                     <small className={match.in_gobgp_rib === false ? "route-lookup-rib-missing" : ""}>
                       GoBGP RIB: {match.in_gobgp_rib === true ? "префикс найден" : match.in_gobgp_rib === false ? "префикс отсутствует" : "не проверено"}
@@ -517,6 +589,7 @@ export function RoutesPage({
                   )}
               </div>
             ))}
+            <PeerCheck data={lookupData} auth={auth} />
             {lookupData.addresses.some((item) => item.match_count > 0) && (
               <div className="route-lookup-next-checks">
                 <strong>Дальше на MikroTik</strong>

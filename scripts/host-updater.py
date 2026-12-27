@@ -18,6 +18,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.update_runner import prepare_runtime, run_command
+from app.storage_retention import StorageError, portal_storage
 
 
 PROJECT_DIR = Path(os.getenv("THE333_PROJECT_DIR", "/opt/the333-bgp")).resolve()
@@ -34,6 +35,7 @@ RESULT_DIR = Path(
 MAX_REQUEST_BYTES = 64 * 1024
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$")
 REQUEST_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+STORAGE_LOCK = threading.Lock()
 CHILD_ENV_PASSTHROUGH = {
     "HOME",
     "LANG",
@@ -348,7 +350,38 @@ class UpdaterHandler(BaseHTTPRequestHandler):
             raise ValueError("request body must be an object")
         return payload
 
+    def handle_storage(self, *, cleanup: bool = False) -> None:
+        if not self.authenticated():
+            self.send_json(403, {"ok": False})
+            return
+        plan_id = None
+        if cleanup:
+            try:
+                payload = self.read_json()
+                plan_id = payload.get("plan_id")
+                if set(payload) != {"plan_id"} or not isinstance(plan_id, str) or not re.fullmatch(r"[a-f0-9]{64}", plan_id):
+                    raise ValueError
+            except ValueError:
+                self.send_json(400, {"ok": False})
+                return
+        if not STORAGE_LOCK.acquire(blocking=False):
+            self.send_json(409, {"ok": False, "code": "storage_busy"})
+            return
+        try:
+            result = portal_storage(PROJECT_DIR, plan_id)
+        except StorageError:
+            self.send_json(409, {"ok": False, "code": "storage_unconfirmed"})
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            self.send_json(503, {"ok": False})
+        else:
+            self.send_json(200, result)
+        finally:
+            STORAGE_LOCK.release()
+
     def do_GET(self) -> None:
+        if self.path == "/api/storage":
+            self.handle_storage()
+            return
         if self.path == "/api/runtime":
             if not self.authenticated():
                 self.send_json(403, {"ok": False, "error": "access denied"})
@@ -369,6 +402,9 @@ class UpdaterHandler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:
+        if self.path == "/api/storage/cleanup":
+            self.handle_storage(cleanup=True)
+            return
         if self.path != "/api/update":
             self.send_json(404, {"ok": False, "error": "not found"})
             return

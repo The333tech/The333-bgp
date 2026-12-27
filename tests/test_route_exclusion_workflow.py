@@ -102,6 +102,25 @@ class RouteExclusionWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "не завершено"):
             main.update_now(trigger="auto")
 
+    def test_preflight_drift_does_not_create_or_replace_pending(self) -> None:
+        for pending in (None, {"exclusions": ["9.9.9.9/32"], "started_at": "old"}):
+            state = {"version": 1, "active": [], "pending": pending}
+            main.write_json_atomic(main.ROUTE_EXCLUSIONS_FILE, state)
+            preview = main.preview_route_exclusions(["1.1.1.0/25"])
+            candidate, meta = main.collect_route_policy_candidate(preview["exclusions"])
+            changed = {**candidate, "9.9.9.9/32": []}
+            for failure in ((changed, meta), RuntimeError("offline")):
+                with (
+                    patch.object(main, "collect_route_policy_candidate", side_effect=[(candidate, meta), failure]),
+                    patch.object(main, "create_system_backup", return_value={}),
+                    patch.object(main, "apply_prefixes") as write,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "после резервирования|offline"):
+                        main.apply_route_exclusions(preview["exclusions"], preview["active_sha256"],
+                                                    preview["change"]["current_sha256"], preview["change"]["candidate_sha256"])
+                    write.assert_not_called()
+                    self.assertEqual(main.read_route_exclusions_state(), state)
+
     def test_failed_backup_does_not_start_policy_change(self) -> None:
         preview = main.preview_route_exclusions(["1.1.1.0/25"])
         with patch.object(main, "create_system_backup", side_effect=OSError("disk full")):

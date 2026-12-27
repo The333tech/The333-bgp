@@ -39,6 +39,7 @@ from app.maintenance import ACTIVE_STATUSES, MaintenanceBusy, mutation_lease, re
 from app.route_schedule import RouteSchedule
 from app.update_failures import public_failure
 from app.update_storage import RESERVE as UPDATE_DISK_RESERVE, configured_floor, filesystem_reserve
+from app.rib_evidence import compare_best_paths, owned_best_path
 from app.route_policy import assess_route_change, normalize_exclusions, route_plan_sha256, subtract_exclusions
 from app.route_origins import (RouteOrigins, capture_route_origins, captured_origins, exclusion_owners,
                                lookup_origins, origin_collection, read_origins, record_origin)
@@ -208,9 +209,10 @@ class RoutePolicyReviewRequired(RuntimeError):
     SOURCE_FAILURES = {"manual_dns_incomplete", "invalid_source"}
     MESSAGES = {
         "stale_preview": "Маршруты или настройки изменились; повторите предпросмотр.",
-        "changed_after_backup": "Маршруты изменились после резервирования; повторите предпросмотр.",
+        "changed_after_backup": "Маршруты изменились после резервирования. Публикация не начиналась. Повторите предпросмотр.",
         "exclusions_incomplete": "Изменение исключений не завершено; автоматическое применение заблокировано.",
-        "large_change": "Большое изменение маршрутов или охвата требует предпросмотра и подтверждения в разделе маршрутов.",
+        "large_change": "Значительное изменение маршрутов, Community или охвата IPv4 требует предпросмотра и подтверждения в разделе «Модули сервисов».",
+        "route_limits": "Число маршрутов выходит за допустимые пределы. Измените источники или модули и повторите расчёт.",
         "manual_dns_incomplete": "DNS не ответил для ручных доменов, пригодной копии нет. Маршруты не изменены. Проверьте предпросмотр ручного источника и повторите сбор.",
         "invalid_source": "Не удалось получить корректный список IPv4, пригодной копии нет. Маршруты не изменены. Проверьте предпросмотр источников.",
     }
@@ -292,6 +294,10 @@ class RoutePreview:
     downloads: dict[str, tuple[bytes, dict[str, Any]]] = field(default_factory=dict)
     key: str = field(default_factory=lambda: secrets.token_hex(16))
     deadline: float = 0
+    toggle: tuple[str, bool] | None = None
+    proposed_sources: list[dict[str, Any]] | None = None
+    change: dict[str, Any] = field(default_factory=dict)
+    approved: bool = False
 
 
 # One bounded, single-use plan per backend process. Never accept routes from the browser.
@@ -325,6 +331,9 @@ def service_dns_collection() -> Iterator[None]:
 @app.middleware("http")
 async def maintenance_write_guard(request: Request, call_next):
     if request.method in {"GET", "HEAD", "OPTIONS"} or request.url.path.startswith("/auth/"):
+        return await call_next(request)
+    if request.url.path == "/api/product/storage/cleanup":
+        # The host takes the exclusive runner + writes locks; a shared lease here would deadlock.
         return await call_next(request)
     try:
         with mutation_lease(MAINTENANCE_DIR):
@@ -631,7 +640,7 @@ def read_product_version() -> str:
     except Exception:
         pass
 
-    return "0.97b"
+    return "0.98b"
 
 
 def product_version_weight(value: str) -> tuple[int, int, int, int]:
@@ -2323,9 +2332,15 @@ def collect_static_prefixes_from_sources(sources: list[dict[str, Any]]) -> tuple
     return prefixes, meta
 
 
+def collection_sources() -> list[dict[str, Any]]:
+    plan = COLLECTING_PREVIEW.get()
+    if plan is not None and plan.proposed_sources is not None:
+        return plan.proposed_sources
+    return read_sources_config()
+
+
 def collect_static_prefixes() -> tuple[list[str], dict[str, Any]]:
-    sources = read_sources_config()
-    return collect_static_prefixes_from_sources(sources)
+    return collect_static_prefixes_from_sources(collection_sources())
 
 
 def normalize_community(value: Any) -> str | None:
@@ -2495,7 +2510,7 @@ def collect_prefixes_for_source_names(source_names: list[str]) -> tuple[set[ipad
         return set(), []
 
     wanted = set(source_names)
-    sources = read_sources_config()
+    sources = collection_sources()
 
     collected: set[ipaddress.IPv4Network] = set()
     stats: list[dict[str, Any]] = []
@@ -2868,14 +2883,11 @@ def gobgp_current_prefixes(timeout_seconds: int = 120) -> set[str]:
     prefixes: set[str] = set()
 
     for line in result.stdout.splitlines():
-        if BGP_NEXTHOP not in line or BGP_COMMUNITY not in line:
+        path = owned_best_path(line, BGP_NEXTHOP, BGP_COMMUNITY)
+        if path is None:
             continue
 
-        match = re.search(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}(?![0-9.])", line)
-        if not match:
-            continue
-
-        network = parse_prefix(match.group(0))
+        network = parse_prefix(path[0])
         if network is not None:
             prefixes.add(str(network))
 
@@ -4424,6 +4436,44 @@ async def api_system_restore_job(request: Request, _: str = Depends(require_auth
     )
 
 
+def storage_request(plan_id: str | None = None) -> JSONResponse:
+    if product_update_job_pending() or read_state(MAINTENANCE_DIR).get("status") in ACTIVE_STATUSES:
+        raise HTTPException(409, "Сначала завершите обновление или восстановление.")
+    if not HOST_UPDATER_SOCKET or not HOST_UPDATER_TOKEN or "CHANGE_ME" in HOST_UPDATER_TOKEN:
+        raise HTTPException(503, "Служба обновлений не настроена. Управление архивами недоступно.")
+    try:
+        with httpx.Client(transport=httpx.HTTPTransport(uds=HOST_UPDATER_SOCKET), base_url="http://localhost",
+                          headers={"x-the333-updater-token": HOST_UPDATER_TOKEN}, timeout=120, trust_env=False) as client:
+            response = (client.get("/api/storage") if plan_id is None else
+                        client.post("/api/storage/cleanup", json={"plan_id": plan_id}))
+        if response.status_code == 404:
+            raise HTTPException(503, "Служба обновлений ещё не поддерживает отчёт о хранилище.")
+        if response.status_code == 409:
+            raise HTTPException(409, "Операция занята, список изменился или защита копий не подтверждена. Получите новый отчёт.")
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            raise ValueError
+    except (httpx.HTTPError, ValueError, OSError) as exc:
+        raise HTTPException(503, "Нет подтверждения от службы обновлений. Проверьте состояние по новому отчёту.") from exc
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/product/storage")
+def api_product_storage(_: str = Depends(require_auth)) -> JSONResponse:
+    return storage_request()
+
+
+@app.post("/api/product/storage/cleanup")
+def api_product_cleanup(payload: dict, _: str = Depends(require_auth)) -> JSONResponse:
+    if not PRODUCT_UPDATE_ENABLED:
+        raise HTTPException(409, "Управление обновлениями из портала отключено.")
+    plan_id = payload.get("plan_id")
+    if set(payload) != {"plan_id"} or not isinstance(plan_id, str) or not re.fullmatch(r"[a-f0-9]{64}", plan_id):
+        raise HTTPException(400, "Сначала получите список очистки.")
+    return storage_request(plan_id)
+
+
 @app.get("/api/product/version")
 async def api_product_version(_: str = Depends(require_auth)) -> JSONResponse:
     return JSONResponse(
@@ -4712,13 +4762,14 @@ def apply_route_exclusions(
             raise RoutePolicyReviewRequired("stale_preview")
         state = read_route_exclusions_state()
         backup = create_system_backup(trigger="route_exclusions", reason="before route exclusion change")
-        state["pending"] = {"exclusions": preview["exclusions"], "started_at": now_iso()}
-        write_json_atomic(ROUTE_EXCLUSIONS_FILE, state)
         with origin_collection():
             candidate, _ = collect_route_policy_candidate(preview["exclusions"])
             if route_plan_sha256(candidate) != candidate_sha256:
                 raise RoutePolicyReviewRequired("changed_after_backup")
             prefixes = sort_prefixes(candidate)
+            # Only replace an earlier recovery marker at the boundary of a new publication.
+            state["pending"] = {"exclusions": preview["exclusions"], "started_at": now_iso()}
+            write_json_atomic(ROUTE_EXCLUSIONS_FILE, state)
             apply_result = apply_prefixes(prefixes, route_communities=candidate)
             write_last_good_snapshot(prefixes, candidate)
         state["active"] = preview["exclusions"]
@@ -4735,7 +4786,7 @@ def apply_route_exclusions(
         return result
 
 
-def validate_update_safety(prefixes: list[str], force_reannounce: bool = False) -> dict[str, Any]:
+def validate_update_safety(prefixes: list[str], force_reannounce: bool = False, *, reviewed=False) -> dict[str, Any]:
     new_count = len(prefixes)
     previous_count = len(read_lines(ADVERTISED_FILE))
 
@@ -4763,7 +4814,7 @@ def validate_update_safety(prefixes: list[str], force_reannounce: bool = False) 
         drop_percent = round(((previous_count - new_count) / previous_count) * 100, 3)
         checks["drop_percent"] = drop_percent
 
-        if drop_percent > MAX_DELTA_PERCENT:
+        if drop_percent > MAX_DELTA_PERCENT and not reviewed:
             checks["ok"] = False
             checks["warnings"].append(
                 f"prefix count drop {drop_percent}% exceeds MAX_DELTA_PERCENT={MAX_DELTA_PERCENT}%"
@@ -4842,7 +4893,7 @@ def record_route_job_stage(stage: str) -> None:
 
 def publication_fingerprint() -> str:
     digest = hashlib.sha256()
-    for path in (ADVERTISED_FILE, ADVERTISED_ROUTE_ATTRIBUTES_FILE, LAST_GOOD_SNAPSHOT_FILE):
+    for path in (ADVERTISED_FILE, ADVERTISED_ROUTE_ATTRIBUTES_FILE, LAST_GOOD_SNAPSHOT_FILE, PUBLICATION_CONTROL_FILE):
         try:
             digest.update(hashlib.sha256(path.read_bytes()).digest())
         except FileNotFoundError:
@@ -4856,15 +4907,39 @@ def verify_preview(plan: RoutePreview) -> None:
         raise RoutePolicyReviewRequired("stale_preview")
 
 
-def take_preview(key: str) -> RoutePreview:
+def route_limit_reason(count: int) -> str | None:
+    minimum = max(MIN_PREFIXES_TO_APPLY, MIN_EXPECTED_PREFIXES)
+    if count < minimum or count > MAX_PREFIXES:
+        return f"Маршрутов: {count}. Допустимо от {minimum} до {MAX_PREFIXES}. Измените состав маршрутов."
+    return None
+
+
+def take_preview(key: str, approval: str | None = None, toggle: tuple[str, bool] | None = None) -> RoutePreview:
     global prepared_preview
     with PREVIEW_LOCK:
         plan = prepared_preview
-        if plan is None or plan.key != key:
+        if plan is None or plan.key != key or plan.toggle != toggle:
             raise RoutePolicyReviewRequired("stale_preview")
         prepared_preview = None
     verify_preview(plan)
+    if route_limit_reason(len(plan.routes)):
+        raise RoutePolicyReviewRequired("route_limits")
+    if approval is not None and approval != plan.change["candidate_sha256"]:
+        raise RoutePolicyReviewRequired("stale_preview")
+    if plan.change["requires_approval"]:
+        if approval is None:
+            raise RoutePolicyReviewRequired("large_change")
+        create_system_backup(trigger="route_review", reason="before reviewed route change")
+        verify_preview(plan)
+        plan.approved = True
     return plan
+
+
+def apply_reviewed_routes(key: str, approval: str | None) -> dict[str, Any]:
+    with ROUTE_MUTATION_LOCK:
+        if publication_is_paused():
+            raise PublicationPaused("Публикация маршрутов приостановлена.")
+        return update_now(preview_id=take_preview(key, approval))
 
 
 def collect_publication_plan(exclusion_state):
@@ -4921,14 +4996,14 @@ def commit_preview_caches(plan: RoutePreview) -> None:
 @service_dns_collection()
 @capture_route_origins
 def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", allow_large: bool = False,
-                       preview_id: str | None = None) -> dict[str, Any]:
+                       preview_id: str | RoutePreview | None = None) -> dict[str, Any]:
     if publication_is_paused():
         raise PublicationPaused("Публикация маршрутов приостановлена. Возобновите её явно.")
     exclusion_state = read_route_exclusions_state()
     if exclusion_state["pending"] is not None:
         raise RoutePolicyReviewRequired("exclusions_incomplete")
     started = time.time()
-    plan = take_preview(preview_id) if preview_id is not None else None
+    plan = take_preview(preview_id) if isinstance(preview_id, str) else preview_id
     if plan is None:
         route_communities, meta, _ = collect_publication_plan(exclusion_state)
     else:
@@ -4951,9 +5026,12 @@ def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", 
     previous_prefixes, previous_attributes = read_last_good_snapshot()
     previous_routes = {prefix: previous_attributes.get(prefix, []) for prefix in previous_prefixes}
     change = assess_route_change(previous_routes, route_communities, MAX_DELTA_PERCENT)
-    if change["requires_approval"]:
+    if plan is not None and plan.change != change:
+        raise RoutePolicyReviewRequired("stale_preview")
+    reviewed = plan is not None and plan.approved
+    if change["requires_approval"] and not reviewed:
         raise RoutePolicyReviewRequired("large_change")
-    safety = validate_update_safety(prefixes, force_reannounce=force_reannounce)
+    safety = validate_update_safety(prefixes, force_reannounce=force_reannounce, reviewed=reviewed)
     safety["route_change"] = change
     safety["allow_large"] = allow_large
     safety["max_prefixes"] = MAX_PREFIXES
@@ -4998,7 +5076,7 @@ def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", 
 
 
 def update_now(force_reannounce: bool = False, trigger: str = "manual", allow_large: bool = False,
-               preview_id: str | None = None) -> dict[str, Any]:
+               preview_id: str | RoutePreview | None = None) -> dict[str, Any]:
     with ROUTE_MUTATION_LOCK:
         revisions = route_setting_revisions()
         try:
@@ -5335,18 +5413,16 @@ def safe_file_info(path: Path) -> dict[str, Any]:
         }
 
 
-def gobgp_rib_count() -> int:
+def gobgp_rib_count(*, advertised=None, comparison=None) -> int:
     result = run_cmd(gobgp_cli_args(["global", "rib", "-a", "ipv4"]), timeout=60)
 
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "gobgp rib failed")
 
-    count = 0
-    for line in result.stdout.splitlines():
-        if line.startswith("*>"):
-            count += 1
-
-    return count
+    rows = [line for line in result.stdout.splitlines() if line.startswith("*>")]
+    if comparison is not None and advertised is not None:
+        comparison.update(compare_best_paths(rows, set(advertised), read_route_attributes(), BGP_NEXTHOP, BGP_COMMUNITY))
+    return len(rows)
 
 
 def route_freshness_status(
@@ -5585,6 +5661,10 @@ def api_diagnostics_bundle(_: str = Depends(require_auth)) -> StreamingResponse:
 
 
 def collect_readiness_snapshot():
+    try:
+        generation = publication_fingerprint()
+    except OSError:
+        generation = None
     advertised_routes = read_lines(ADVERTISED_FILE)
     last_good_routes = read_lines(LAST_GOOD_FILE)
     status_data = read_json(STATUS_FILE, {})
@@ -5605,6 +5685,7 @@ def collect_readiness_snapshot():
     )
 
     rib_count = None
+    comparison = {}
     errors: list[str] = []
 
     if not gobgp_api_ready:
@@ -5624,11 +5705,19 @@ def collect_readiness_snapshot():
 
     try:
         if gobgp_api_ready:
-            rib_count = gobgp_rib_count()
-            if not paused and rib_count != advertised_count:
+            rib_count = gobgp_rib_count(advertised=None if paused else advertised_routes, comparison=comparison)
+            if generation is None or generation != publication_fingerprint():
+                comparison.clear()
+                rib_count = None
+                errors.append("Не удалось подтвердить снимок публикации. Повторите проверку.")
+            elif not paused and rib_count != advertised_count:
                 errors.append(f"rib_count mismatch: rib={rib_count}, advertised={advertised_count}")
+            elif comparison.get("matches") is False:
+                errors.append("Префиксы или Community в GoBGP отличаются от публикации.")
     except Exception as e:
         log_exception("gobgp rib count failed in readiness check", e)
+        comparison.clear()
+        rib_count = None
         errors.append("Не удалось прочитать GoBGP RIB.")
 
     is_ready = len(errors) == 0
@@ -5639,9 +5728,11 @@ def collect_readiness_snapshot():
         "app": APP_NAME,
         "gobgp_ready": gobgp_api_ready,
         "rib_count": rib_count,
+        "rib_comparison": comparison or None,
         "advertised_count": advertised_count,
         "last_good_count": last_good_count,
         "status_ok": status_ok,
+        "source_settings_restored": status_data.get("mode") == "source_toggle_update_failed" and status_data.get("rolled_back") is True,
         "publication": publication,
         "errors": errors,
         "time": now_iso(),
@@ -5859,43 +5950,51 @@ async def api_sources_set_enabled(request: Request, _: str = Depends(require_aut
     )
 
 
+def toggled_sources(sources: list[dict[str, Any]], name: str, enabled: bool) -> list[dict[str, Any]]:
+    result = copy.deepcopy(sources)
+    for source in result:
+        if source.get("name") == name:
+            source["enabled"] = enabled
+            return validate_sources_config(result)
+    raise HTTPException(status_code=404, detail="Источник не найден.")
+
+
 def set_source_enabled_and_update(
-    name: str,
-    enabled: bool,
-    allow_large: bool,
+    name: str, enabled: bool, preview_id: str | None = None, approval: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     with ROUTE_MUTATION_LOCK:
+        if publication_is_paused():
+            raise HTTPException(status_code=409, detail="Публикация маршрутов приостановлена.")
+        plan = take_preview(preview_id, approval, (name, enabled)) if preview_id else None
         previous_sources = read_sources_config()
-
-        next_sources = copy.deepcopy(previous_sources)
-        found = False
-
-        for source in next_sources:
-            if source.get("name") == name:
-                source["enabled"] = enabled
-                found = True
-                break
-
-        if not found:
-            raise HTTPException(status_code=404, detail=f"source not found: {name}")
-
-        validated = validate_sources_config(next_sources)
-        backup_path = backup_sources_file()
-        write_json_atomic(SOURCES_FILE, validated)
-
+        validated = toggled_sources(previous_sources, name, enabled)
+        with STATE_WRITE_LOCK:
+            if plan is not None:
+                verify_preview(plan)
+                if validated != plan.proposed_sources:
+                    raise RoutePolicyReviewRequired("stale_preview")
+                # Only this one reviewed setting may change before the final live RIB check.
+                plan.revisions["sources"] = hashlib.sha256(json.dumps([validated], sort_keys=True).encode()).hexdigest()
+            backup_path = backup_sources_file()
+            write_json_atomic(SOURCES_FILE, validated)
         try:
-            update_result = update_now(False, "source_toggle", allow_large)
+            update_result = update_now(False, "source_toggle", False, plan)
         except Exception as e:
             log_exception(f"source toggle update failed: {name}", e)
-            write_json_atomic(SOURCES_FILE, previous_sources)
+            with STATE_WRITE_LOCK:
+                restored = read_sources_config() == validated
+                if restored:
+                    write_json_atomic(SOURCES_FILE, previous_sources)
 
             result = {
                 "ok": False,
                 "mode": "source_toggle_update_failed",
                 "name": name,
                 "enabled_requested": enabled,
-                "rolled_back": True,
-                "error": e.public_message if isinstance(e, RoutePolicyReviewRequired) else public_error("Источник сохранён обратно: обновление маршрутов не выполнено."),
+                "rolled_back": restored,
+                "error": e.public_message if isinstance(e, RoutePolicyReviewRequired) else public_error(
+                    "Настройка источника восстановлена. Проверьте состояние маршрутов." if restored
+                    else "Настройки изменились параллельно. Проверьте источник и состояние маршрутов."),
                 "backup": str(backup_path) if backup_path else None,
                 "time": now_iso(),
             }
@@ -5913,25 +6012,44 @@ def set_source_enabled_and_update(
         }, 200
 
 
+def source_toggle_fields(payload: Any) -> tuple[str, bool]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("name"), str) or not payload["name"].strip() or not isinstance(payload.get("enabled"), bool):
+        raise HTTPException(status_code=400, detail="Нужны имя источника и новое состояние.")
+    return payload["name"].strip(), payload["enabled"]
+
+
+def review_fields(payload: dict) -> tuple[str | None, str | None]:
+    key, digest = payload.get("preview_id"), payload.get("approve_sha256")
+    if "preview_id" in payload and (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key)):
+        raise HTTPException(status_code=400, detail="Некорректный расчёт. Повторите предпросмотр.")
+    if "approve_sha256" in payload and (not key or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        raise HTTPException(status_code=400, detail="Подтверждение не соответствует расчёту.")
+    return key, digest
+
+
+@app.post("/api/sources/toggle-preview")
+async def api_source_toggle_preview(payload: dict, _: str = Depends(require_auth)) -> JSONResponse:
+    toggle = source_toggle_fields(payload)
+    try:
+        result = await asyncio.to_thread(build_service_apply_preview, toggle)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except RoutePolicyReviewRequired as exc:
+        raise HTTPException(status_code=409, detail=exc.public_message) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log_exception("source toggle preview failed", exc)
+        raise HTTPException(status_code=409, detail="Расчёт не выполнен. Проверьте источники и модули. Настройки не изменены.") from exc
+
+
 @app.post("/api/sources/set-enabled-update")
-async def api_sources_set_enabled_update(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
-    payload = await request.json()
-    name = str(payload.get("name", "")).strip()
-    enabled = payload.get("enabled")
-    allow_large = bool(payload.get("allow_large", False))
-
-    if not name:
-        raise HTTPException(status_code=400, detail="name is required")
-
-    if not isinstance(enabled, bool):
-        raise HTTPException(status_code=400, detail="enabled must be boolean")
-
-    result, status_code = await asyncio.to_thread(
-        set_source_enabled_and_update,
-        name,
-        enabled,
-        allow_large,
-    )
+async def api_sources_set_enabled_update(payload: dict, _: str = Depends(require_auth)) -> JSONResponse:
+    name, enabled = source_toggle_fields(payload)
+    key, digest = review_fields(payload)
+    try:
+        result, status_code = await asyncio.to_thread(set_source_enabled_and_update, name, enabled, key, digest)
+    except RoutePolicyReviewRequired as exc:
+        raise HTTPException(status_code=409, detail=exc.public_message) from exc
     return JSONResponse(result, status_code=status_code)
 
 
@@ -6043,17 +6161,8 @@ def status_full(_: str = Depends(require_auth)) -> JSONResponse:
 
 @app.post("/update")
 async def update(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
-    allow_large = False
-
     try:
-        payload = await request.json()
-        if isinstance(payload, dict):
-            allow_large = bool(payload.get("allow_large", False))
-    except Exception:
-        allow_large = False
-
-    try:
-        return JSONResponse(await asyncio.to_thread(update_now, False, "manual", allow_large))
+        return JSONResponse(await asyncio.to_thread(update_now, False, "manual", False))
     except Exception as e:
         log_exception("manual route update failed", e)
         result = {
@@ -6070,19 +6179,12 @@ async def update(request: Request, _: str = Depends(require_auth)) -> JSONRespon
 
 @app.post("/api/update/job")
 async def update_job(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
-    allow_large = False
-    preview_id = None
-
+    preview_id = approval = None
     try:
         payload = await request.json()
-        if isinstance(payload, dict):
-            allow_large = bool(payload.get("allow_large", False))
-            if "preview_id" in payload:
-                preview_id = payload["preview_id"]
-                if not isinstance(preview_id, str) or not re.fullmatch(r"[a-f0-9]{32}", preview_id):
-                    raise HTTPException(status_code=400, detail="Некорректный расчёт. Повторите предпросмотр.")
-        else:
+        if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="Неверный формат запроса.")
+        preview_id, approval = review_fields(payload)
     except (ValueError, UnicodeError):
         if await request.body():
             raise HTTPException(status_code=400, detail="Не удалось прочитать параметры применения.")
@@ -6092,8 +6194,8 @@ async def update_job(request: Request, _: str = Depends(require_auth)) -> JSONRe
             kind="route_update",
             key="route_update:manual",
             title="Применение маршрутов",
-            target=lambda: update_now(False, "manual", allow_large, preview_id),
-            payload={"allow_large": allow_large, "confirmed_preview": preview_id is not None},
+            target=lambda: apply_reviewed_routes(preview_id, approval) if preview_id else update_now(),
+            payload={"confirmed_preview": preview_id is not None},
         )
     )
 
@@ -6800,6 +6902,89 @@ async def api_route_probe(request: Request, _: str = Depends(require_auth)) -> J
     }, headers={"Cache-Control": "no-store"})
 
 
+def route_lookup_evidence(domain, clients, addresses, answers):
+    generation = publication_fingerprint()
+    routes, snapshot_at, origins = route_lookup_snapshot()
+    try:
+        state = read_route_exclusions_state()
+        exclusions = [ipaddress.ip_network(value) for value in state["active"]]
+        known = state["pending"] is None
+    except (OSError, RuntimeError):
+        exclusions, known = [], False
+    cache = read_json(SERVICE_DNS_CACHE_FILE, {}) if domain else {}
+    domains = cache.get("domains") if isinstance(cache, dict) else None
+    entries = domains.get(domain) if isinstance(domains, dict) else None
+    ips = entries.get("ips") if isinstance(entries, dict) else None
+    now = time.time()
+    results = []
+    has_matches = False
+    for address in addresses:
+        ip = ipaddress.IPv4Address(address)
+        matches = sorted(
+            ((network, communities) for network, communities in routes if ip in network),
+            key=lambda item: (-item[0].prefixlen, int(item[0].network_address)),
+        )
+        has_matches = has_matches or bool(matches)
+        entry = ips.get(address) if isinstance(ips, dict) else None
+        entry = entry if isinstance(entry, dict) else {}
+        stale = parse_iso_ts(entry.get("stale_since"))
+        results.append({
+            "from_client": address in clients,
+            "server_answer": address in answers if answers is not None else None,
+            "last_seen": entry.get("last_seen") if parse_iso_ts(entry.get("last_seen")) else None,
+            "in_grace": stale is not None and 0 <= now - stale <= SERVICE_DNS_CACHE_GRACE_SECONDS,
+            "exclusion": next((str(net) for net in exclusions if ip in net), None) if known else None,
+            "address": address,
+            "origins": lookup_origins(origins, ip) if matches else [],
+            "probe_allowed": is_public_remote_ip(address),
+            "matches": [{"prefix": str(network), "communities": communities, "in_gobgp_rib": None}
+                        for network, communities in matches[:16]],
+            "match_count": len(matches),
+        })
+    return generation, results, has_matches, snapshot_at, len(routes), origins is not None, known
+
+
+def lookup_peer_choices():
+    try:
+        return sorted(ip for ip, admin in gobgp_peer_inventory().items() if admin == 1)
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired, KeyError, TypeError) as exc:
+        raise HTTPException(503, "Не удалось получить список пиров GoBGP.") from exc
+
+
+@app.get("/api/routes/peers")
+def api_route_peers(_: str = Depends(require_auth)) -> JSONResponse:
+    return JSONResponse({"peers": lookup_peer_choices()}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/routes/peer")
+def api_route_peer(payload: dict, _: str = Depends(require_auth)) -> JSONResponse:
+    peer, prefix = payload.get("peer"), payload.get("prefix")
+    if not isinstance(peer, str) or not isinstance(prefix, str):
+        raise HTTPException(400, "Выберите пир и сеть.")
+    generation = publication_fingerprint()
+    if publication_is_paused() or peer not in lookup_peer_choices():
+        raise HTTPException(409, "Публикация остановлена или пир не включён.")
+    routes, _, _ = route_lookup_snapshot()
+    if not any(prefix == str(network) for network, _ in routes):
+        raise HTTPException(409, "Сеть отсутствует в текущем снимке. Повторите поиск.")
+    try:
+        result = run_cmd(gobgp_cli_args(["-j", "neighbor", peer, "adj-out", prefix, "-a", "ipv4"]), timeout=10)
+        if result.returncode or len(result.stdout) > 1024 * 1024:
+            raise ValueError
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict) or set(data) - {prefix}:
+            raise ValueError
+        paths = data.get(prefix, [])
+        if not isinstance(paths, list) or not all(isinstance(item, dict) for item in paths):
+            raise ValueError
+    except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise HTTPException(503, "Нет данных Adj-RIB-Out. Проверьте сессию выбранного пира.") from exc
+    if generation != publication_fingerprint():
+        raise HTTPException(409, "Публикация изменилась. Повторите поиск.")
+    return JSONResponse({"peer": peer, "prefix": prefix, "in_adj_out": bool(paths), "checked_at": now_iso()},
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/routes/lookup")
 async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
     try:
@@ -6812,8 +6997,17 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
     if not query or len(query) > 253:
         raise HTTPException(status_code=400, detail="Введите адрес IPv4 или полное имя домена.")
     kind, normalized = route_lookup_host(query)
-    routes, snapshot_at, origins = route_lookup_snapshot()
-
+    values = payload.get("client_ips", [])
+    if not isinstance(values, list) or len(values) > 16 or (kind != "domain" and values):
+        raise HTTPException(400, "Для домена можно указать до 16 IP-адресов клиента.")
+    try:
+        if any(not isinstance(value, str) or "%" in value for value in values):
+            raise ValueError
+        clients = list(dict.fromkeys(ipaddress.ip_address(value.strip()) for value in values))
+    except ValueError as exc:
+        raise HTTPException(400, "Проверьте IP-адреса клиента. Укажите адреса без маски и порта.") from exc
+    client_v4 = [str(ip) for ip in clients if ip.version == 4]
+    resolved = None
     dns_error = None
     dns_truncated = False
     if kind == "ip":
@@ -6834,23 +7028,10 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
             addresses = []
             dns_error = "DNS не вернул адреса IPv4 или не ответил вовремя."
 
-    results = []
-    has_matches = False
-    for address in addresses:
-        ip = ipaddress.IPv4Address(address)
-        matches = sorted(
-            ((network, communities) for network, communities in routes if ip in network),
-            key=lambda item: (-item[0].prefixlen, int(item[0].network_address)),
-        )
-        has_matches = has_matches or bool(matches)
-        results.append({
-            "address": address,
-            "origins": lookup_origins(origins, ip) if matches else [],
-            "probe_allowed": is_public_remote_ip(address),
-            "matches": [{"prefix": str(network), "communities": communities, "in_gobgp_rib": None}
-                        for network, communities in matches[:16]],
-            "match_count": len(matches),
-        })
+    addresses = list(dict.fromkeys(client_v4 + addresses))
+    generation, results, has_matches, snapshot_at, route_count, origin_available, known = await asyncio.to_thread(
+        route_lookup_evidence, normalized if kind == "domain" else None, client_v4, addresses, resolved if not dns_error else None,
+    )
 
     rib_checked = False
     rib_error = None
@@ -6864,21 +7045,26 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             rib_error = "GoBGP RIB временно недоступен; наличие маршрута не подтверждено."
 
+    mode = read_publication_control()["mode"]
+    if generation != await asyncio.to_thread(publication_fingerprint):
+        raise HTTPException(409, "Публикация изменилась во время поиска. Повторите проверку.")
     return JSONResponse({
         "ok": True,
         "kind": kind,
         "query": query,
         "normalized": normalized,
+        "client_ipv6": [str(ip) for ip in clients if ip.version == 6],
+        "exclusions_known": known,
         "snapshot_updated_at": snapshot_at,
-        "snapshot_route_count": len(routes),
+        "snapshot_route_count": route_count,
         "checked_at": now_iso(),
         "dns_error": dns_error,
         "dns_truncated": dns_truncated,
         "addresses": results,
         "rib_checked": rib_checked,
         "rib_error": rib_error,
-        "publication_mode": read_publication_control()["mode"],
-        "origin_available": origins is not None,
+        "publication_mode": mode,
+        "origin_available": origin_available,
     }, headers={"Cache-Control": "no-store"})
 
 
@@ -7172,8 +7358,9 @@ def backup_service_catalog_file() -> Path | None:
         return None
 
     SERVICE_CATALOG_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    backup_path = SERVICE_CATALOG_BACKUP_DIR / f"service_catalog.user.{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.json"
-    backup_path.write_text(SERVICE_USER_CATALOG_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup_path = SERVICE_CATALOG_BACKUP_DIR / f"service_catalog.user.{stamp}-{uuid.uuid4().hex}.json"
+    write_bytes_atomic(backup_path, SERVICE_USER_CATALOG_FILE.read_bytes())
     return backup_path
 
 
@@ -10089,13 +10276,16 @@ def dns_freshness(stats: list[dict[str, Any]]) -> dict[str, int]:
 
 
 @service_dns_collection()
-def build_service_apply_preview() -> dict[str, Any]:
+def build_service_apply_preview(toggle: tuple[str, bool] | None = None) -> dict[str, Any]:
     global prepared_preview
     exclusions = read_route_exclusions_state()
     if exclusions["pending"] is not None:
         raise RoutePolicyReviewRequired("exclusions_incomplete")
     with origin_collection() as origins:
         plan = RoutePreview(route_setting_revisions(), publication_fingerprint(), origins)
+        if toggle is not None:
+            plan.toggle = toggle
+            plan.proposed_sources = toggled_sources(read_sources_config(), *toggle)
         with isolated_collection(plan):
             plan.routes, plan.meta, base_prefixes = collect_publication_plan(exclusions)
 
@@ -10115,6 +10305,8 @@ def build_service_apply_preview() -> dict[str, Any]:
     would_delete = sort_prefixes(current_set - final_set)
     unchanged = len(final_set & current_set)
     changed = sum(attributes.get(p, []) != plan.routes[p] for p in final_set & current_set)
+    previous, previous_attrs = read_last_good_snapshot()
+    plan.change = assess_route_change({p: previous_attrs.get(p, []) for p in previous}, plan.routes, MAX_DELTA_PERCENT)
     plan.deadline = time.monotonic() + PREVIEW_TTL
     verify_preview(plan)
     with PREVIEW_LOCK:
@@ -10123,6 +10315,9 @@ def build_service_apply_preview() -> dict[str, Any]:
     return {
         "ok": True,
         "preview_id": plan.key,
+        "change": plan.change,
+        "widest_added": min(would_add, key=lambda p: int(p.split("/")[1]), default=None),
+        "blocked_reason": route_limit_reason(len(final_prefixes)),
         "expires_in_seconds": PREVIEW_TTL,
         "dns": dns_freshness(service_result.get("service_stats", [])),
         "mode": "service_apply_preview",

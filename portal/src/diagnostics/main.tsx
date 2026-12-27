@@ -110,7 +110,9 @@ function Diagnostics() {
     files: diagnostics.files, time: diagnostics.time,
   };
   const files = Array.isArray(diagnostics?.files) ? diagnostics.files : [];
-  const synced = typeof ready?.rib_count === "number" && ready.rib_count === ready.advertised_count;
+  const evidence = ready?.rib_comparison;
+  const paused = ready?.publication && ready.publication.mode !== "publishing";
+  const synced = !paused && typeof ready?.rib_count === "number" && ready.rib_count === ready.advertised_count && evidence?.matches !== false;
   if (result.unauthorized) return <main className="page"><section className="card">
     <h1>Нужна авторизация</h1><a className="button" href="/">Войти снова</a>
   </section></main>;
@@ -131,11 +133,15 @@ function Diagnostics() {
       </nav>
     </section>
     <section className="grid summary">
-      <div className="card metric"><span>Backend</span>{readiness(ready?.ready, "Работает", "Не готов")}
-        <small>{Array.isArray(ready?.errors) && ready.errors.length ? ready.errors.join("; ") : ready ? "Проверка готовности" : "/ready"}</small></div>
+      <div className="card metric"><span>Backend API</span>{readiness(ready || diagnostics ? true : undefined, "Работает", "Нет ответа")}
+        <small>{!ready ? "Нет данных /ready" : ready.ready ? "Проверка готовности пройдена" : "Проверка готовности не пройдена"}</small>
+        {!!ready?.errors?.length && <small>{ready.errors.map(error => error === "last status is not ok"
+          ? "Последняя операция не выполнена" : error).join("; ")}</small>}</div>
       <div className="card metric"><span>GoBGP</span>{readiness(ready?.gobgp_ready, "Онлайн", "Офлайн")}<small>gRPC API</small></div>
       <div className="card metric"><span>Опубликовано</span><strong className="blue">{formatCount(ready?.advertised_count)}</strong><small>Префиксы сервиса</small></div>
-      <div className="card metric"><span>RIB</span><strong className={synced ? "ok" : "warn"}>{formatCount(ready?.rib_count)}</strong><small>Маршруты в GoBGP</small></div>
+      <div className="card metric"><span>RIB</span><strong className={synced ? "ok" : "warn"}>{formatCount(ready?.rib_count)}</strong>
+        <small>{paused ? "Публикация не подтверждена" : ready?.rib_count == null ? "Нет данных" :
+          !synced ? "Есть расхождение" : evidence ? "Состав совпадает" : "Количество совпадает"}</small></div>
     </section>
     <section className="ops-strip" aria-label="Системная информация backend">
       {Object.entries(strip).map(([name, value]) => <div key={name} className="ops-cell"><span>{name}</span><strong>{value}</strong></div>)}
@@ -164,6 +170,8 @@ function Diagnostics() {
               {!ready ? "нет данных" : ready.ready ? "штатно" : "требует внимания"}
             </span>
           </div>
+          {typeof ready?.status_ok === "boolean" && !ready.unconfigured && <p>Последняя операция: {ready.status_ok ? "успешно" : "ошибка"}.
+            {ready.source_settings_restored && " Настройки источника восстановлены."}</p>}
           <div className="kv-grid">
             {Object.entries(details).map(([name, value]) => <div className="kv" key={name}><span>{name}</span><strong>{value}</strong></div>)}
           </div>
