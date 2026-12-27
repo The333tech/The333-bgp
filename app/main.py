@@ -39,7 +39,7 @@ from app.maintenance import ACTIVE_STATUSES, MaintenanceBusy, mutation_lease, re
 from app.route_schedule import RouteSchedule
 from app.update_failures import public_failure
 from app.update_storage import RESERVE as UPDATE_DISK_RESERVE, configured_floor, filesystem_reserve
-from app.rib_evidence import compare_best_paths
+from app.rib_evidence import compare_best_paths, owned_best_path
 from app.route_policy import assess_route_change, normalize_exclusions, route_plan_sha256, subtract_exclusions
 from app.route_origins import (RouteOrigins, capture_route_origins, captured_origins, exclusion_owners,
                                lookup_origins, origin_collection, read_origins, record_origin)
@@ -2883,14 +2883,11 @@ def gobgp_current_prefixes(timeout_seconds: int = 120) -> set[str]:
     prefixes: set[str] = set()
 
     for line in result.stdout.splitlines():
-        if BGP_NEXTHOP not in line or BGP_COMMUNITY not in line:
+        path = owned_best_path(line, BGP_NEXTHOP, BGP_COMMUNITY)
+        if path is None:
             continue
 
-        match = re.search(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}(?![0-9.])", line)
-        if not match:
-            continue
-
-        network = parse_prefix(match.group(0))
+        network = parse_prefix(path[0])
         if network is not None:
             prefixes.add(str(network))
 
@@ -5664,7 +5661,10 @@ def api_diagnostics_bundle(_: str = Depends(require_auth)) -> StreamingResponse:
 
 
 def collect_readiness_snapshot():
-    generation = publication_fingerprint()
+    try:
+        generation = publication_fingerprint()
+    except OSError:
+        generation = None
     advertised_routes = read_lines(ADVERTISED_FILE)
     last_good_routes = read_lines(LAST_GOOD_FILE)
     status_data = read_json(STATUS_FILE, {})
@@ -5706,16 +5706,18 @@ def collect_readiness_snapshot():
     try:
         if gobgp_api_ready:
             rib_count = gobgp_rib_count(advertised=None if paused else advertised_routes, comparison=comparison)
-            if generation != publication_fingerprint():
+            if generation is None or generation != publication_fingerprint():
                 comparison.clear()
                 rib_count = None
-                errors.append("Публикация изменилась во время сверки. Повторите проверку.")
+                errors.append("Не удалось подтвердить снимок публикации. Повторите проверку.")
             elif not paused and rib_count != advertised_count:
                 errors.append(f"rib_count mismatch: rib={rib_count}, advertised={advertised_count}")
             elif comparison.get("matches") is False:
                 errors.append("Префиксы или Community в GoBGP отличаются от публикации.")
     except Exception as e:
         log_exception("gobgp rib count failed in readiness check", e)
+        comparison.clear()
+        rib_count = None
         errors.append("Не удалось прочитать GoBGP RIB.")
 
     is_ready = len(errors) == 0
@@ -6026,8 +6028,8 @@ def review_fields(payload: dict) -> tuple[str | None, str | None]:
 
 
 @app.post("/api/sources/toggle-preview")
-async def api_source_toggle_preview(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
-    toggle = source_toggle_fields(await request.json())
+async def api_source_toggle_preview(payload: dict, _: str = Depends(require_auth)) -> JSONResponse:
+    toggle = source_toggle_fields(payload)
     try:
         result = await asyncio.to_thread(build_service_apply_preview, toggle)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
@@ -6041,8 +6043,7 @@ async def api_source_toggle_preview(request: Request, _: str = Depends(require_a
 
 
 @app.post("/api/sources/set-enabled-update")
-async def api_sources_set_enabled_update(request: Request, _: str = Depends(require_auth)) -> JSONResponse:
-    payload = await request.json()
+async def api_sources_set_enabled_update(payload: dict, _: str = Depends(require_auth)) -> JSONResponse:
     name, enabled = source_toggle_fields(payload)
     key, digest = review_fields(payload)
     try:

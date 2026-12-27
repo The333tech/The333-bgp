@@ -136,7 +136,9 @@ export function Dashboard({ data, navigate }: { data: PortalData; navigate: (tar
     ? serviceCatalog.length || servicesCache?.services_count || 0
     : serviceRoutes?.services_count ?? (serviceStats.length || "—");
   const backendOk = ready !== null || diagnostics?.ok === true;
-  const lastUpdateOk = ready && !ready.unconfigured ? ready.status_ok : latestEvent ? latestEvent.ok : lastStatus?.ok;
+  // A failed job may reach history even when the previous successful snapshot remains active.
+  const lastUpdateOk = ready && !ready.unconfigured && ready.status_ok === false
+    ? false : latestEvent?.ok ?? lastStatus?.ok;
   const lastError = ready?.source_settings_restored ? "Настройки источника восстановлены. " +
     (lastStatus?.error || "Проверьте действующий набор в RIB.") :
     (lastStatus?.ok === false && lastStatus.error) || latestEvent?.error || "есть ошибка обновления";
@@ -425,9 +427,9 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
           <span>Опубликовано <IconArrowUpRight size={17} /></span>
           <strong>{publishedTotal(data)}</strong>
           <span className="route-delta">
-            {latestEvent?.ok && latestEvent.added != null && latestEvent.deleted != null
+            {lastUpdateOk && latestEvent?.ok && latestEvent.added != null && latestEvent.deleted != null
               ? <><b className="ok">+{latestEvent.added}</b><b className="bad">−{latestEvent.deleted}</b>за сбор</>
-              : latestEvent?.ok === false ? "Последний сбор не выполнен" : "Нет данных об изменениях"}
+              : lastUpdateOk === false ? "Последний сбор не выполнен" : "Нет данных об изменениях"}
           </span>
           <RouteTrend records={data.history?.history ?? []} />
           <small>{latestEvent?.time ? `Сбор: ${formatDate(latestEvent.time)}` : "История сборов"}</small>
@@ -591,6 +593,7 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
           </div>
 
           <div className="ops-update-list" tabIndex={0} role="region" aria-label="Результат сбора">
+            {lastUpdateOk === false && <div className="action-status-box warn">{lastError}</div>}
             <div className="ops-update-row">
               <span>Время</span>
               <strong>{formatDate(latestEvent?.time ?? lastStatus?.updated_at ?? lastStatus?.time)}</strong>
@@ -617,11 +620,11 @@ ${attentionStatusItems.map((item) => `- ${item.label}: ${item.detail}`).join("\n
             </div>
             <div className="ops-update-row">
               <span>Добавлено</span>
-              <strong>{routeValue(latestEvent?.added ?? lastStatus?.apply?.added)}</strong>
+              <strong>{lastUpdateOk ? routeValue(latestEvent?.added ?? lastStatus?.apply?.added) : "—"}</strong>
             </div>
             <div className="ops-update-row">
               <span>Удалено</span>
-              <strong>{routeValue(latestEvent?.deleted ?? lastStatus?.apply?.deleted)}</strong>
+              <strong>{lastUpdateOk ? routeValue(latestEvent?.deleted ?? lastStatus?.apply?.deleted) : "—"}</strong>
             </div>
           </div>
         </section>

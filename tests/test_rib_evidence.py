@@ -39,6 +39,12 @@ class RibEvidenceTests(unittest.TestCase):
         self.assertEqual(result["rib_comparison"]["changed"], ["1.1.1.0/24"])
 
     def test_no_false_match_during_write_or_pause(self):
+        for values in ([PermissionError()], ["before", PermissionError()]):
+            with patch.object(main, "publication_fingerprint", side_effect=values):
+                result = self.check(self.one, self.two)
+                self.assertFalse(result["ready"])
+                self.assertIsNone(result["rib_comparison"])
+                self.assertIsNone(result["rib_count"])
         with patch.object(main, "publication_fingerprint", side_effect=["before", "after"]):
             result = self.check(self.one, self.two)
             self.assertFalse(result["ready"])
@@ -52,3 +58,17 @@ class RibEvidenceTests(unittest.TestCase):
             self.assertFalse(result["ready"])
             self.assertTrue(result["rib_comparison"]["matches"])
             self.assertFalse(result["status_ok"])
+
+    def test_exact_owner_for_both_readiness_and_route_lookup(self):
+        rows = [self.one, self.two.replace(main.BGP_COMMUNITY, main.BGP_COMMUNITY + "0"),
+                self.two.replace(main.BGP_NEXTHOP, main.BGP_NEXTHOP + "0")]
+        self.assertEqual(self.check(*rows)["rib_comparison"]["unclassified_count"], 2)
+        self.assertEqual(main.gobgp_current_prefixes(), {"1.1.1.0/24"})
+
+    def test_multiple_large_communities_in_gobgp_490_format(self):
+        row = self.one.replace("64500:1:2]", "64500:1:2, 64500:2:1]")
+        with patch.object(main, "read_route_attributes", return_value={
+            "1.1.1.0/24": ["64500:2:1", "64500:1:2"], "8.8.8.0/24": []}):
+            evidence = self.check(row, self.two)["rib_comparison"]
+        self.assertTrue(evidence["matches"])
+        self.assertTrue(evidence["attributes_checked"])

@@ -135,7 +135,8 @@ function Diagnostics() {
     <section className="grid summary">
       <div className="card metric"><span>Backend API</span>{readiness(ready || diagnostics ? true : undefined, "Работает", "Нет ответа")}
         <small>{!ready ? "Нет данных /ready" : ready.ready ? "Проверка готовности пройдена" : "Проверка готовности не пройдена"}</small>
-        {!!ready?.errors?.length && <small>{ready.errors.join("; ")}</small>}</div>
+        {!!ready?.errors?.length && <small>{ready.errors.map(error => error === "last status is not ok"
+          ? "Последняя операция не выполнена" : error).join("; ")}</small>}</div>
       <div className="card metric"><span>GoBGP</span>{readiness(ready?.gobgp_ready, "Онлайн", "Офлайн")}<small>gRPC API</small></div>
       <div className="card metric"><span>Опубликовано</span><strong className="blue">{formatCount(ready?.advertised_count)}</strong><small>Префиксы сервиса</small></div>
       <div className="card metric"><span>RIB</span><strong className={synced ? "ok" : "warn"}>{formatCount(ready?.rib_count)}</strong>

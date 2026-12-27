@@ -6,19 +6,26 @@ _LARGE = re.compile(r"\{LargeCommunity:\s*\[([^\]]*)\]\}")
 _COMMUNITY = re.compile(r"\d+:\d+:\d+")
 
 
+def owned_best_path(line: str, nexthop: str, community: str) -> tuple[str, str] | None:
+    columns = line.split(None, 3)
+    if len(columns) < 4 or columns[0] != "*>" or columns[2] != nexthop:
+        return None
+    tags = _STANDARD.search(columns[3])
+    if not tags or community not in {tag.strip() for tag in tags[1].split(",")}:
+        return None
+    return columns[1], columns[3]
+
+
 def compare_best_paths(rows: list[str], expected: set[str], attributes: dict[str, list[str]],
                        nexthop: str, community: str) -> dict:
     actual = set()
     changed = set()
     known = attributes.keys() == expected
     for line in rows:
-        columns = line.split(None, 3)
-        if len(columns) < 4 or columns[0] != "*>" or columns[2] != nexthop:
+        path = owned_best_path(line, nexthop, community)
+        if not path:
             continue
-        prefix, detail = columns[1], columns[3]
-        tags = _STANDARD.search(detail)
-        if not tags or community not in {tag.strip() for tag in tags[1].split(",")}:
-            continue
+        prefix, detail = path
         actual.add(prefix)
         if prefix not in attributes:
             continue
