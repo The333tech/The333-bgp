@@ -193,7 +193,8 @@ if [[ -d .git && "${THE333_REQUIRE_TRACKED_RELEASE_FILES:-false}" == "true" ]]; 
 fi
 
 if [[ -d .git || "${THE333_STRICT_RELEASE_TREE:-false}" == "true" ]]; then
-  for forbidden in ".env" "data" "backups" "portal/node_modules" "portal/dist" "portal/dist-diagnostics" "the333ctl.sh"; do
+  for forbidden in ".env" "data" "backups" "portal/node_modules" "portal/dist" "portal/dist-diagnostics" \
+      "portal/test-results" "portal/playwright-report" "the333ctl.sh"; do
     if [[ -d .git ]]; then
       if git ls-files --error-unmatch "${forbidden}" >/dev/null 2>&1; then
         fail "forbidden release artifact is tracked: ${forbidden}"
@@ -214,6 +215,8 @@ grep -RIn \
     --exclude-dir=node_modules \
     --exclude-dir=dist \
     --exclude-dir=dist-diagnostics \
+    --exclude-dir=test-results \
+    --exclude-dir=playwright-report \
     --exclude-dir=__pycache__ \
     --exclude-dir=data \
     --exclude-dir=backups \

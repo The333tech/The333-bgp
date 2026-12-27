@@ -1,6 +1,8 @@
 node_modules/
 dist/
 dist-diagnostics/
+test-results/
+playwright-report/
 .vite/
 *.tsbuildinfo
 npm-debug.log*
