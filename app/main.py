@@ -332,6 +332,9 @@ def service_dns_collection() -> Iterator[None]:
 async def maintenance_write_guard(request: Request, call_next):
     if request.method in {"GET", "HEAD", "OPTIONS"} or request.url.path.startswith("/auth/"):
         return await call_next(request)
+    if request.url.path == "/api/product/storage/cleanup":
+        # The host takes the exclusive runner + writes locks; a shared lease here would deadlock.
+        return await call_next(request)
     try:
         with mutation_lease(MAINTENANCE_DIR):
             if request.url.path != "/api/product/update/job" and product_update_job_pending():
@@ -4436,6 +4439,44 @@ async def api_system_restore_job(request: Request, _: str = Depends(require_auth
     )
 
 
+def storage_request(plan_id: str | None = None) -> JSONResponse:
+    if product_update_job_pending() or read_state(MAINTENANCE_DIR).get("status") in ACTIVE_STATUSES:
+        raise HTTPException(409, "Сначала завершите обновление или восстановление.")
+    if not HOST_UPDATER_SOCKET or not HOST_UPDATER_TOKEN or "CHANGE_ME" in HOST_UPDATER_TOKEN:
+        raise HTTPException(503, "Служба обновлений не настроена. Управление архивами недоступно.")
+    try:
+        with httpx.Client(transport=httpx.HTTPTransport(uds=HOST_UPDATER_SOCKET), base_url="http://localhost",
+                          headers={"x-the333-updater-token": HOST_UPDATER_TOKEN}, timeout=120, trust_env=False) as client:
+            response = (client.get("/api/storage") if plan_id is None else
+                        client.post("/api/storage/cleanup", json={"plan_id": plan_id}))
+        if response.status_code == 404:
+            raise HTTPException(503, "Служба обновлений ещё не поддерживает отчёт о хранилище.")
+        if response.status_code == 409:
+            raise HTTPException(409, "Операция занята, список изменился или защита копий не подтверждена. Получите новый отчёт.")
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            raise ValueError
+    except (httpx.HTTPError, ValueError, OSError) as exc:
+        raise HTTPException(503, "Нет подтверждения от службы обновлений. Проверьте состояние по новому отчёту.") from exc
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/product/storage")
+def api_product_storage(_: str = Depends(require_auth)) -> JSONResponse:
+    return storage_request()
+
+
+@app.post("/api/product/storage/cleanup")
+def api_product_cleanup(payload: dict, _: str = Depends(require_auth)) -> JSONResponse:
+    if not PRODUCT_UPDATE_ENABLED:
+        raise HTTPException(409, "Управление обновлениями из портала отключено.")
+    plan_id = payload.get("plan_id")
+    if set(payload) != {"plan_id"} or not isinstance(plan_id, str) or not re.fullmatch(r"[a-f0-9]{64}", plan_id):
+        raise HTTPException(400, "Сначала получите список очистки.")
+    return storage_request(plan_id)
+
+
 @app.get("/api/product/version")
 async def api_product_version(_: str = Depends(require_auth)) -> JSONResponse:
     return JSONResponse(
@@ -7316,8 +7357,9 @@ def backup_service_catalog_file() -> Path | None:
         return None
 
     SERVICE_CATALOG_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    backup_path = SERVICE_CATALOG_BACKUP_DIR / f"service_catalog.user.{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.json"
-    backup_path.write_text(SERVICE_USER_CATALOG_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup_path = SERVICE_CATALOG_BACKUP_DIR / f"service_catalog.user.{stamp}-{uuid.uuid4().hex}.json"
+    write_bytes_atomic(backup_path, SERVICE_USER_CATALOG_FILE.read_bytes())
     return backup_path
 
 

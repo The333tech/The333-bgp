@@ -74,6 +74,7 @@ required_files=(
   "requirements.in"
   "app/main.py"
   "app/route_origins.py"
+  "app/rib_evidence.py"
   "app/route_schedule.py"
   "app/dns_resolver.py"
   "app/maintenance.py"
@@ -98,6 +99,7 @@ required_files=(
   "portal/scripts/test-service-status.mjs"
   "portal/scripts/test-route-path.mjs"
   "portal/src/App.tsx"
+  "portal/src/components/StorageMaintenance.tsx"
   "portal/diagnostics.html"
   "portal/src/diagnostics/main.tsx"
   "portal/src/diagnostics/useDiagnostics.ts"
@@ -147,6 +149,7 @@ source_required_files=(
   "tests/test_dns_cache.py"
   "tests/test_dns_budget.py"
   "tests/test_storage_retention.py"
+  "tests/test_rib_evidence.py"
   "tests/storage_docker_smoke.py"
   "tests/test_remote_fetch_security.py"
   "tests/test_route_transaction.py"
@@ -222,7 +225,7 @@ case "${placeholder_scan_status}" in
   *) fail "release tree search failed (exit ${placeholder_scan_status})" ;;
 esac
 
-"${PYTHON_BIN}" -m py_compile app/main.py app/route_schedule.py app/route_origins.py app/dns_resolver.py app/storage_retention.py scripts/storage-maintenance.py scripts/host-updater.py scripts/extract-release.py scripts/migrate-env.py
+"${PYTHON_BIN}" -m py_compile app/main.py app/route_schedule.py app/route_origins.py app/rib_evidence.py app/dns_resolver.py app/storage_retention.py scripts/storage-maintenance.py scripts/host-updater.py scripts/extract-release.py scripts/migrate-env.py
 bash -n install.sh
 bash -n docker/gobgp-entrypoint.sh
 bash -n docker/backend-entrypoint.sh

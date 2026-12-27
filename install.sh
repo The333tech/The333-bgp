@@ -997,7 +997,7 @@ download_manifest_file() {
   fi
   # Only the final HTTP response counts. Do not log Location or signed URLs.
   result="$(awk '
-    /^HTTP\// { status=$2; limited=0 }
+    /^HTTP\// { sub(/\r$/, ""); status=$2; limited=0 }
     tolower($1)=="x-ratelimit-remaining:" && $2 ~ /^0\r?$/ { limited=1 }
     tolower($1)=="retry-after:" && NF>1 { limited=1 }
     END {

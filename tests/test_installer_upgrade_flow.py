@@ -1260,13 +1260,13 @@ class InstallerUpgradeFlowTests(unittest.TestCase):
             configure_compose_files() { return 0; }
             build_and_restart() {
               printf 'readiness:%s\n' "$1" >> "${event_log}"
-              [[ "${scenario}:$1" != "runtime-fail:strict" ]]
+              [[ "${scenario}:$1" != "runtime-fail:strict" && "${scenario}" != "rollback-fail" ]]
             }
             stop_runtime_for_rollback() { printf 'stop\n' >> "${event_log}"; }
             restore_release_files_from_backup() { printf 'restore\n' >> "${event_log}"; }
             update_project
         """).lstrip(), 0o755)
-        for scenario in ("success", "record-fail", "runtime-fail", "cleanup-fail"):
+        for scenario in ("success", "record-fail", "runtime-fail", "rollback-fail", "cleanup-fail"):
             self._write(release / ".env.example", "GOBGP_CORE_IMAGE_VERSION=4.9.0-r2\n")
             log = self.root / f"retention-{scenario}.log"
             result = subprocess.run(["bash", str(harness), str(patched), str(self.project), str(log), str(release), scenario],
@@ -1281,7 +1281,10 @@ class InstallerUpgradeFlowTests(unittest.TestCase):
                 self.assertEqual(events, ["storage:record"])
             else:
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(events, ["storage:record", "activate", "readiness:strict", "stop", "restore", "readiness:legacy"])
+                expected = ["storage:record", "activate", "readiness:strict", "stop", "restore", "readiness:legacy"]
+                if scenario == "runtime-fail":
+                    expected.append("storage:rolled-back")
+                self.assertEqual(events, expected)
 
     def test_update_backup_restores_backend_after_archive_failure(self) -> None:
         result, events = self._run_update_backup_harness(archive_failure=True)

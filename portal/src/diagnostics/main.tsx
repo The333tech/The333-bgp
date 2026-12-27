@@ -134,7 +134,8 @@ function Diagnostics() {
     </section>
     <section className="grid summary">
       <div className="card metric"><span>Backend API</span>{readiness(ready || diagnostics ? true : undefined, "Работает", "Нет ответа")}
-        <small>{!ready ? "Нет данных /ready" : ready.ready ? "Проверка готовности пройдена" : "Проверка готовности не пройдена"}</small></div>
+        <small>{!ready ? "Нет данных /ready" : ready.ready ? "Проверка готовности пройдена" : "Проверка готовности не пройдена"}</small>
+        {!!ready?.errors?.length && <small>{ready.errors.join("; ")}</small>}</div>
       <div className="card metric"><span>GoBGP</span>{readiness(ready?.gobgp_ready, "Онлайн", "Офлайн")}<small>gRPC API</small></div>
       <div className="card metric"><span>Опубликовано</span><strong className="blue">{formatCount(ready?.advertised_count)}</strong><small>Префиксы сервиса</small></div>
       <div className="card metric"><span>RIB</span><strong className={synced ? "ok" : "warn"}>{formatCount(ready?.rib_count)}</strong>
@@ -168,9 +169,8 @@ function Diagnostics() {
               {!ready ? "нет данных" : ready.ready ? "штатно" : "требует внимания"}
             </span>
           </div>
-          {ready && !ready.unconfigured && <p>Последняя операция: {ready.status_ok ? "успешно" : "ошибка"}.
+          {typeof ready?.status_ok === "boolean" && !ready.unconfigured && <p>Последняя операция: {ready.status_ok ? "успешно" : "ошибка"}.
             {ready.source_settings_restored && " Настройки источника восстановлены."}</p>}
-          {ready?.errors?.length ? <p>{ready.errors.join("; ")}</p> : null}
           <div className="kv-grid">
             {Object.entries(details).map(([name, value]) => <div className="kv" key={name}><span>{name}</span><strong>{value}</strong></div>)}
           </div>

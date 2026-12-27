@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.storage_retention import Docker, Retention, StorageError, operation_lock, storage_report
+from app.maintenance import read_state
 
 
 def size_text(value: int) -> str:
@@ -49,7 +50,7 @@ def show_plan(plan: dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("report", "cleanup", "record", "complete"))
+    parser.add_argument("command", choices=("report", "cleanup", "record", "complete", "rolled-back"))
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--target-version")
     parser.add_argument("--apply", action="store_true")
@@ -80,14 +81,17 @@ def main() -> int:
                     print(f"Образ: {', '.join(image['references'])}; логический размер {size_text(image['logical_bytes'])}")
                 show_plan(report["cleanup"])
             return 0
-        if args.command in {"record", "complete"}:
+        if args.command in {"record", "complete", "rolled-back"}:
             if args.archive is None or (args.command == "record" and not args.target_version):
                 parser.error("internal snapshot operation requires --archive and, for record, --target-version")
             with operation_lock(project, internal=True):
+                operation = read_state(project / "runtime" / "operations")
                 if args.command == "record":
-                    retention.capture(args.archive, args.target_version)
+                    retention.capture(args.archive, args.target_version, operation)
+                elif args.command == "rolled-back":
+                    retention.rolled_back(args.archive, operation)
                 else:
-                    retention.complete(args.archive)
+                    retention.complete(args.archive, operation)
                     plan = retention.plan()
                     show_plan(plan)
                     if not plan["blockers"]:

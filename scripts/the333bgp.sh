@@ -1010,7 +1010,7 @@ download_manifest_file() {
   fi
   # Only the final HTTP response counts. Do not log Location or signed URLs.
   result="$(awk '
-    /^HTTP\// { status=$2; limited=0 }
+    /^HTTP\// { sub(/\r$/, ""); status=$2; limited=0 }
     tolower($1)=="x-ratelimit-remaining:" && $2 ~ /^0\r?$/ { limited=1 }
     tolower($1)=="retry-after:" && NF>1 { limited=1 }
     END {
@@ -1682,6 +1682,10 @@ update_project() {
   configure_compose_files
   if build_and_restart legacy; then
     operation_stage rolled_back
+    if [[ "${retention_registered}" == "true" ]]; then
+      storage_maintenance rolled-back --archive "${backup_archive}" \
+        || log "Warning: rollback snapshot could not be verified and remains protected."
+    fi
     fail "update failed; the previous version was restored automatically"
   fi
 

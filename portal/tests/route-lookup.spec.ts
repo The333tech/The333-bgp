@@ -63,6 +63,36 @@ test("explains longest saved prefix without claiming router state", async ({ pag
   await page.screenshot({ path: testInfo.outputPath("route-lookup-mobile.png"), fullPage: true });
 });
 
+test("distinguishes client DNS, exclusions and IPv6 without probing", async ({ page, context }) => {
+  const calls: string[] = [];
+  await context.route("**/backend/**", route => {
+    const path = new URL(route.request().url()).pathname.replace("/backend", "");
+    if (path === "/auth/session") return route.fulfill({ json: { csrf_token: "test", expires_at: "2099-01-01T00:00:00Z" } });
+    if (path.startsWith("/api/routes/") && !path.includes("exclusions")) calls.push(path);
+    if (path === "/api/routes/lookup") {
+      expect(route.request().postDataJSON()).toEqual({ query: "api.example.org", client_ips: ["1.1.1.1", "2001:db8::1"] });
+      return route.fulfill({ json: {
+        kind: "domain", normalized: "api.example.org", client_ipv6: ["2001:db8::1"],
+        addresses: [{ address: "1.1.1.1", from_client: true, server_answer: false, last_seen: new Date().toISOString(),
+          in_grace: true, match_count: 0, matches: [], exclusion: "1.1.1.1/32" }],
+      } });
+    }
+    return route.fulfill({ status: 503, body: "Unavailable" });
+  });
+  await page.goto("/");
+  await page.locator(".nav-item").filter({ hasText: "Маршруты" }).click();
+  const panel = page.getByRole("region", { name: "Проверка адреса по маршрутам" });
+  await panel.getByLabel("IP-адрес или домен").fill("api.example.org");
+  await panel.getByLabel("IP клиента для домена").fill("1.1.1.1, 2001:db8::1");
+  await panel.getByRole("button", { name: "Проверить", exact: true }).click();
+  for (const text of ["нет в текущем ответе", "Действует исключение", "только IPv4", "временно сохранён"]) {
+    await expect(panel).toContainText(text);
+  }
+  await panel.getByLabel("IP клиента для домена").clear();
+  await expect(panel).not.toContainText("Действует исключение");
+  expect(calls.filter(path => /lookup|probe|peer/.test(path))).toEqual(["/api/routes/lookup"]);
+});
+
 test("does not offer a TCP probe or router checks without a matching route", async ({ page, context }) => {
   await context.route("**/backend/**", async (route) => {
     const path = new URL(route.request().url()).pathname.replace("/backend", "");
