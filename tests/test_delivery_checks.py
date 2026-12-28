@@ -10,11 +10,23 @@ from pathlib import Path
 from unittest.mock import patch
 
 from delivery_smoke import (
-    DeliverySmoke, REPOSITORIES, candidate_archive, extract, fetch, published_baseline, validate_refs, verify_release_assets,
+    DeliverySmoke, REPOSITORIES, candidate_archive, extract, fetch, published_baseline, upgrade_images, validate_refs,
+    verify_release_assets,
 )
 
 
 class DeliveryCheckTests(unittest.TestCase):
+    def test_upgrade_pins_only_the_core_when_revision_is_preserved(self):
+        old = {name: repository + "@sha256:" + "a" * 64 for name, repository in REPOSITORIES.items()}
+        new = {name: repository + "@sha256:" + "b" * 64 for name, repository in REPOSITORIES.items()}
+        expected = upgrade_images(old, new, "4.9.0-r5", "4.9.0-r5")
+        self.assertEqual(expected, {"core": old["core"], "backend": new["backend"], "portal": new["portal"]})
+        self.assertNotEqual(old["core"], new["core"])
+        self.assertEqual(upgrade_images(old, new, "4.9.0-r4", "4.9.0-r5"), new)
+        for missing in (None, "", "4.9.0", "latest"):
+            with self.subTest(missing=missing), self.assertRaisesRegex(RuntimeError, "invalid core revision"):
+                upgrade_images(old, new, missing, missing)
+
     def test_published_upgrade_baseline_uses_versions_not_api_order(self):
         releases = [{"tag_name": tag} for tag in ("v0.9b", "v0.97.2b", "v0.98b", "v0.97.11b", "v0.99b", "other")]
         releases.append({"tag_name": "v0.97.12b", "draft": True})

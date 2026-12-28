@@ -70,6 +70,17 @@ def validate_refs(images):
     return images
 
 
+def upgrade_images(previous, target, previous_core, target_core):
+    for version in (previous_core, target_core):
+        require(bool(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+", version or "")), "invalid core revision")
+    # A new release rebuilds all images, but an unchanged routing core keeps its pinned digest.
+    return {**target, "core": previous["core"] if previous_core == target_core else target["core"]}
+
+
+def core_identity():
+    return run("docker", "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", "the333-gobgp-core", capture=True).strip()
+
+
 def fetch(url):
     require(url.startswith("https://"), "HTTPS required")
     with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "The333-BGP-delivery-test"}), timeout=60) as response:
@@ -275,12 +286,13 @@ class DeliverySmoke:
         run("sudo", "rm", "-rf", str(PROJECT), "/run/the333-bgp")
         self.owns_runtime = False
 
-    def install(self, archive):
+    def install(self, archive, published_images):
         target = self.temp / ("install-" + secrets.token_hex(4))
         extract(archive, target)
         version = (target / "VERSION").read_text().strip()
         manifest = json.loads((target / "update-manifest.json").read_text())
         expected_images = validate_refs(next(item for item in manifest["versions"] if item["version"] == version)["images"])
+        require(expected_images == published_images, "archive images differ from external references")
         environment = {**os.environ, "THE333_PROJECT_DIR": str(PROJECT), "THE333_IMAGE_MODE": "prebuilt",
             "THE333_BIND_IP": "127.0.0.1", "LOCAL_AS": "64512", "ROUTER_ID": "127.0.0.2",
             "BGP_NEXTHOP": "127.0.0.2", "PEER_ADDRESS": "127.0.0.1", "PEER_AS": "64513",
@@ -352,13 +364,15 @@ class DeliverySmoke:
 
     def execute(self):
         images = validate_refs({name: (self.args.images_dir / f"{name}.ref").read_text().strip() for name in REPOSITORIES})
-        self.images = images
         current = (ROOT / "VERSION").read_text().strip()
         if self.args.release_assets:
             clean = verify_release_assets(self.args.release_assets, images, current, self.temp / "verify-release")
         else:
             clean = candidate_archive(self.temp / "clean", images, current)
-        self.install(clean)
+        self.install(clean, images)
+        target_core = environment_file(PROJECT / ".env.example").get("GOBGP_CORE_IMAGE_VERSION")
+        require(environment_file(PROJECT / ".env").get("GOBGP_CORE_IMAGE_VERSION") == target_core,
+                "clean installation core revision mismatch")
         self.mark("clean archive installation on native " + platform.machine())
         self.remove_runtime()
         previous_dir = self.temp / "previous"
@@ -368,8 +382,10 @@ class DeliverySmoke:
             releases = json.loads(fetch("https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=100"))
             # Candidate checks use a synthetic higher version, so the current release is eligible.
             previous = published_baseline(releases, current if self.args.release_assets else "9000.1b")
-        previous_archive, _old_images = verified_previous(previous, previous_dir)
-        api = self.install(previous_archive)
+        previous_archive, old_images = verified_previous(previous, previous_dir)
+        api = self.install(previous_archive, old_images)
+        previous_core = environment_file(PROJECT / ".env").get("GOBGP_CORE_IMAGE_VERSION")
+        self.images = upgrade_images(old_images, images, previous_core, target_core)
         api.call("/api/runtime-settings", {"route_auto_update": {"enabled": False}, "automatic_backup": {"enabled": False}}, method="PUT")
         api.call("/api/sources", [{"name": "delivery-static", "type": "static", "enabled": True, "prefixes": ["1.1.1.0/24"]}], method="PUT")
         api.call("/update", {})
@@ -381,8 +397,14 @@ class DeliverySmoke:
         second = "9000.2b"
         archive = clean if self.args.release_assets else candidate_archive(self.temp / "upgrade", images, first, base_archive=clean)
         self.index(archive, first)
+        before_core = core_identity()
         self.update(first, "succeeded")
         self.check_state(api, first)
+        require(environment_file(PROJECT / ".env").get("GOBGP_CORE_IMAGE_VERSION") == target_core,
+                "wrong updated core revision")
+        if previous_core == target_core:
+            require(core_identity() == before_core, "unchanged core was restarted during upgrade")
+            self.mark("unchanged routing core: pinned digest, container and start time preserved")
         self.mark("published previous release -> candidate; disconnected client; session/data/pause preserved")
         api.call("/api/routes/publication/resume", {})
         lookup = api.call("/api/routes/lookup", {"query": "1.1.1.42"})
