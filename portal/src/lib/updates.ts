@@ -1,11 +1,11 @@
 import type { ProductUpdatesResponse, ProductUpdateVersion } from "../components/useProductUpdates";
 
-export const PRODUCT_VERSION = "0.98b";
+export const PRODUCT_VERSION = "0.98.1b";
 export const UPDATE_VERSIONS = [
   {
-    id: "0.98b",
-    version: "0.98b",
-    title: "v0.98b",
+    id: "0.98.1b",
+    version: "0.98.1b",
+    title: "v0.98.1b",
     channel: "beta",
     status: "текущая версия",
     date: "декабрь 2026",
