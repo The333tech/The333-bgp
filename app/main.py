@@ -41,6 +41,7 @@ from app.update_failures import public_failure
 from app.update_storage import RESERVE as UPDATE_DISK_RESERVE, configured_floor, filesystem_reserve
 from app.rib_evidence import compare_best_paths, owned_best_path
 from app.route_policy import assess_route_change, normalize_exclusions, route_plan_sha256, subtract_exclusions
+from app import route_history
 from app.route_origins import (RouteOrigins, capture_route_origins, captured_origins, exclusion_owners,
                                lookup_origins, origin_collection, read_origins, record_origin)
 from app.session_store import SessionStore, load_or_create_salt
@@ -1026,11 +1027,19 @@ ROUTE_SCHEDULE = RouteSchedule()
 
 
 @lru_cache(maxsize=1)
-def snapshot_collection_time(path: Path, modified_ns: int, size: int):
+def snapshot_metadata(path: Path, modified_ns: int, size: int, inode: int):
     snapshot = read_json(path, {})
     if isinstance(snapshot, dict) and snapshot.get("prefixes"):
-        return snapshot.get("updated_at")
-    return None
+        return {key: snapshot.get(key) for key in ("updated_at", "publication_id")}
+    return {}
+
+
+def current_snapshot_metadata():
+    try:
+        info = LAST_GOOD_SNAPSHOT_FILE.stat()
+    except FileNotFoundError:
+        return {}
+    return snapshot_metadata(LAST_GOOD_SNAPSHOT_FILE, info.st_mtime_ns, info.st_size, info.st_ino)
 
 
 def route_schedule_status(route):
@@ -1045,11 +1054,7 @@ def route_schedule_status(route):
             return {"schedule_state": "exclusions", "next_run_at": None}
     except RuntimeError:
         return {"schedule_state": "exclusions", "next_run_at": None}
-    try:
-        info = LAST_GOOD_SNAPSHOT_FILE.stat()
-        stamp = snapshot_collection_time(LAST_GOOD_SNAPSHOT_FILE, info.st_mtime_ns, info.st_size)
-    except FileNotFoundError:
-        stamp = None
+    stamp = current_snapshot_metadata().get("updated_at")
     return ROUTE_SCHEDULE.status(route, stamp)
 
 
@@ -2309,6 +2314,7 @@ def collect_static_prefixes_from_sources(sources: list[dict[str, Any]]) -> tuple
     for source in sources:
         source_prefixes, stat = collect_one_source(source)
         record_origin("source", str(source.get("name", "")), str(source.get("name", "")), source_prefixes)
+        stat["source_key"] = route_history.source_key(source)
         collected.update(source_prefixes)
         if stat["accepted"] > 0 and stat["error"] is None:
             stat["selected"] = True
@@ -2811,23 +2817,43 @@ def read_last_good_snapshot() -> tuple[list[str], dict[str, list[str]]]:
 def write_last_good_snapshot(
     prefixes: list[str],
     route_communities: dict[str, list[str]],
+    source_stats: list[dict[str, Any]] | None = None,
 ) -> None:
     normalized_prefixes = sort_prefixes(set(prefixes))
     normalized_communities = normalize_route_communities(
         set(normalized_prefixes),
         route_communities,
     )
-    write_json_atomic(
-        LAST_GOOD_SNAPSHOT_FILE,
-        {
-            "version": 1,
-            "prefixes": normalized_prefixes,
-            "route_communities": normalized_communities,
-            "origins": captured_origins(normalized_communities),
-            "updated_at": now_iso(),
-        },
-    )
+    try:
+        previous = read_json(LAST_GOOD_SNAPSHOT_FILE, {}, strict=True)
+    except (OSError, RuntimeError):
+        previous = {}
+    snapshot = {
+        "version": 1, "publication_id": uuid.uuid4().hex,
+        "prefixes": normalized_prefixes,
+        "route_communities": normalized_communities,
+        "origins": captured_origins(normalized_communities),
+        "updated_at": now_iso(),
+    }
+    write_json_atomic(LAST_GOOD_SNAPSHOT_FILE, snapshot)
     write_prefixes_file(LAST_GOOD_FILE, normalized_prefixes)
+
+    # Neither a full disk nor unusable historical data can undo a verified RIB.
+    if not isinstance(previous, dict):
+        previous = {}
+    if previous.get("prefixes"):
+        try:
+            write_bytes_atomic(LAST_GOOD_SNAPSHOT_FILE.with_name(route_history.HISTORY_NAME),
+                               route_history.make_changes(previous, snapshot))
+        except Exception:
+            LOGGER.warning("Previous route evidence unavailable; publication is intact")
+    if source_stats:
+        try:
+            path = LAST_GOOD_SNAPSHOT_FILE.with_name(route_history.TRENDS_NAME)
+            baseline = route_history.unpack(path, previous, route_history.MAX_TRENDS) or {}
+            write_bytes_atomic(path, route_history.make_trends(previous, snapshot, source_stats, baseline))
+        except Exception:
+            LOGGER.warning("Source comparison unavailable; publication is intact")
 
 
 def gobgp_add(prefix: str, extra_communities: list[str] | None = None) -> tuple[bool, str]:
@@ -3842,6 +3868,8 @@ def safe_config_file_path(name: str) -> Path:
 
 
 def system_backup_skip_path(path: Path) -> bool:
+    if path.parent == DATA_DIR and path.name in (route_history.HISTORY_NAME, route_history.TRENDS_NAME):
+        return True
     if path_is_relative_to(path, SYSTEM_BACKUP_DIR):
         return True
     if path_is_relative_to(path, SYSTEM_RESTORE_STAGING_DIR):
@@ -4763,7 +4791,7 @@ def apply_route_exclusions(
         state = read_route_exclusions_state()
         backup = create_system_backup(trigger="route_exclusions", reason="before route exclusion change")
         with origin_collection():
-            candidate, _ = collect_route_policy_candidate(preview["exclusions"])
+            candidate, metadata = collect_route_policy_candidate(preview["exclusions"])
             if route_plan_sha256(candidate) != candidate_sha256:
                 raise RoutePolicyReviewRequired("changed_after_backup")
             prefixes = sort_prefixes(candidate)
@@ -4771,7 +4799,7 @@ def apply_route_exclusions(
             state["pending"] = {"exclusions": preview["exclusions"], "started_at": now_iso()}
             write_json_atomic(ROUTE_EXCLUSIONS_FILE, state)
             apply_result = apply_prefixes(prefixes, route_communities=candidate)
-            write_last_good_snapshot(prefixes, candidate)
+            write_last_good_snapshot(prefixes, candidate, metadata.get("source", {}).get("source_stats"))
         state["active"] = preview["exclusions"]
         state["pending"] = None
         write_json_atomic(ROUTE_EXCLUSIONS_FILE, state)
@@ -5050,6 +5078,7 @@ def _update_now_locked(force_reannounce: bool = False, trigger: str = "manual", 
     write_last_good_snapshot(
         prefixes,
         route_communities,
+        meta.get("source_stats"),
     )
     if plan is not None:
         try:
@@ -5210,7 +5239,7 @@ async def startup_update_once() -> None:
                 "ok": True,
                 "mode": "startup_unconfigured",
                 "startup_restore": False,
-                "startup_restore_ok": True,
+                "startup_restore_ok": None,
                 "time": now_iso(),
             }
         )
@@ -5522,6 +5551,8 @@ def build_diagnostics_payload(*, detailed=True, readiness=None) -> dict[str, Any
         "advertised_routes_summary": summarize_prefixes(advertised_routes),
         "last_good_routes_summary": summarize_prefixes(last_good_routes),
         "sources_count": len(sources) if isinstance(sources, list) else None,
+        "source_declines": [name for name, point in source_trends(snapshot, sources).items()
+                            if point["streak"] >= 2],
         "last_status": status_data,
         "route_freshness": route_freshness_status(runtime_settings, snapshot),
         "safe_env": {
@@ -6092,6 +6123,13 @@ async def api_sources_restore(request: Request, _: str = Depends(require_auth)) 
     )
 
 
+def source_trends(snapshot, sources):
+    if not isinstance(snapshot, dict) or not isinstance(sources, list):
+        return {}
+    return route_history.visible_trends(LAST_GOOD_SNAPSHOT_FILE.with_name(route_history.TRENDS_NAME),
+                                        snapshot, sources)
+
+
 @app.get("/api/sources")
 def api_get_sources(_: str = Depends(require_auth)) -> JSONResponse:
     sources = read_sources_config()
@@ -6099,6 +6137,7 @@ def api_get_sources(_: str = Depends(require_auth)) -> JSONResponse:
         {
             "ok": True,
             "sources": sources,
+            "trends": source_trends(current_snapshot_metadata(), sources),
             "freshness": {source["name"]: source_freshness(source["url"].strip())
                           for source in sources if source.get("type") == "url" and source.get("url")},
             "time": now_iso(),
@@ -6793,7 +6832,7 @@ def route_set_meta() -> list[dict[str, Any]]:
     ]
 
 
-def route_lookup_snapshot() -> tuple[list[tuple[ipaddress.IPv4Network, list[str]]], str | None, RouteOrigins | None]:
+def route_lookup_snapshot(*, history=False):
     if not LAST_GOOD_SNAPSHOT_FILE.is_file():
         raise HTTPException(status_code=503, detail="Сохранённый снимок маршрутов пока недоступен.")
     try:
@@ -6819,7 +6858,8 @@ def route_lookup_snapshot() -> tuple[list[tuple[ipaddress.IPv4Network, list[str]
             raise HTTPException(status_code=503, detail="Атрибуты сохранённого снимка повреждены.")
         routes.append((network, attributes))
     origins = read_origins(snapshot.get("origins"), {str(network): attributes for network, attributes in routes})
-    return routes, snapshot.get("updated_at") if isinstance(snapshot.get("updated_at"), str) else None, origins
+    changes = route_history.read_changes(LAST_GOOD_SNAPSHOT_FILE, snapshot) if history else None
+    return routes, snapshot.get("updated_at") if isinstance(snapshot.get("updated_at"), str) else None, origins, changes
 
 
 def route_lookup_host(query: str) -> tuple[str, str]:
@@ -6869,7 +6909,7 @@ async def api_route_probe(request: Request, _: str = Depends(require_auth)) -> J
     if not is_public_remote_ip(str(address)):
         raise HTTPException(status_code=400, detail="Проверять можно только публичный адрес IPv4.")
 
-    routes, _, _ = route_lookup_snapshot()
+    routes, _, _, _ = route_lookup_snapshot()
     matching_prefixes = {str(network) for network, _ in routes if address in network}
     if not matching_prefixes:
         raise HTTPException(status_code=409, detail="Адрес отсутствует в последнем успешном наборе маршрутов.")
@@ -6902,9 +6942,35 @@ async def api_route_probe(request: Request, _: str = Depends(require_auth)) -> J
     }, headers={"Cache-Control": "no-store"})
 
 
-def route_lookup_evidence(domain, clients, addresses, answers):
-    generation = publication_fingerprint()
-    routes, snapshot_at, origins = route_lookup_snapshot()
+_lookup_reads: dict[tuple, asyncio.Task] = {}
+
+
+def lookup_generation():
+    return publication_fingerprint(), read_gobgp_generation()
+
+
+async def shared_lookup_read(generation, operation, *args, **kwargs):
+    """Share only running diagnostic reads on this loop. No TTL or positive cache."""
+    if not generation[1] and operation is gobgp_current_prefixes:
+        return await asyncio.to_thread(operation, *args, **kwargs)
+    key = (asyncio.get_running_loop(), generation, operation, args, tuple(sorted(kwargs.items())))
+    task = _lookup_reads.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+        _lookup_reads[key] = task
+
+        def finish(done):
+            if _lookup_reads.get(key) is done:
+                _lookup_reads.pop(key)
+            if not done.cancelled():
+                done.exception()  # All waiting clients might have disconnected.
+
+        task.add_done_callback(finish)
+    return await asyncio.shield(task)
+
+
+def route_lookup_evidence(snapshot, domain, clients, addresses, answers):
+    routes, snapshot_at, origins, history = snapshot
     try:
         state = read_route_exclusions_state()
         exclusions = [ipaddress.ip_network(value) for value in state["active"]]
@@ -6928,20 +6994,23 @@ def route_lookup_evidence(domain, clients, addresses, answers):
         entry = ips.get(address) if isinstance(ips, dict) else None
         entry = entry if isinstance(entry, dict) else {}
         stale = parse_iso_ts(entry.get("stale_since"))
+        exclusion = next((str(net) for net in exclusions if ip in net), None) if known else None
+        owners = lookup_origins(origins, ip) if matches and origins is not None else None
         results.append({
             "from_client": address in clients,
             "server_answer": address in answers if answers is not None else None,
             "last_seen": entry.get("last_seen") if parse_iso_ts(entry.get("last_seen")) else None,
             "in_grace": stale is not None and 0 <= now - stale <= SERVICE_DNS_CACHE_GRACE_SECONDS,
-            "exclusion": next((str(net) for net in exclusions if ip in net), None) if known else None,
+            "exclusion": exclusion,
+            "comparison": route_history.compare_ip(history, ip, matches, origins, owners, exclusion),
             "address": address,
-            "origins": lookup_origins(origins, ip) if matches else [],
+            "origins": owners or [],
             "probe_allowed": is_public_remote_ip(address),
             "matches": [{"prefix": str(network), "communities": communities, "in_gobgp_rib": None}
                         for network, communities in matches[:16]],
             "match_count": len(matches),
         })
-    return generation, results, has_matches, snapshot_at, len(routes), origins is not None, known
+    return results, has_matches, snapshot_at, len(routes), origins is not None, known
 
 
 def lookup_peer_choices():
@@ -6964,7 +7033,7 @@ def api_route_peer(payload: dict, _: str = Depends(require_auth)) -> JSONRespons
     generation = publication_fingerprint()
     if publication_is_paused() or peer not in lookup_peer_choices():
         raise HTTPException(409, "Публикация остановлена или пир не включён.")
-    routes, _, _ = route_lookup_snapshot()
+    routes, _, _, _ = route_lookup_snapshot()
     if not any(prefix == str(network) for network, _ in routes):
         raise HTTPException(409, "Сеть отсутствует в текущем снимке. Повторите поиск.")
     try:
@@ -7029,15 +7098,17 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
             dns_error = "DNS не вернул адреса IPv4 или не ответил вовремя."
 
     addresses = list(dict.fromkeys(client_v4 + addresses))
-    generation, results, has_matches, snapshot_at, route_count, origin_available, known = await asyncio.to_thread(
-        route_lookup_evidence, normalized if kind == "domain" else None, client_v4, addresses, resolved if not dns_error else None,
+    generation = await asyncio.to_thread(lookup_generation)
+    snapshot = await shared_lookup_read(generation, route_lookup_snapshot, history=True)
+    results, has_matches, snapshot_at, route_count, origin_available, known = await asyncio.to_thread(
+        route_lookup_evidence, snapshot, normalized if kind == "domain" else None, client_v4, addresses, resolved if not dns_error else None,
     )
 
     rib_checked = False
     rib_error = None
     if has_matches:
         try:
-            current_prefixes = await asyncio.to_thread(gobgp_current_prefixes, 15)
+            current_prefixes = await shared_lookup_read(generation, gobgp_current_prefixes, 15)
             rib_checked = True
             for item in results:
                 for match in item["matches"]:
@@ -7046,8 +7117,8 @@ async def api_route_lookup(request: Request, _: str = Depends(require_auth)) -> 
             rib_error = "GoBGP RIB временно недоступен; наличие маршрута не подтверждено."
 
     mode = read_publication_control()["mode"]
-    if generation != await asyncio.to_thread(publication_fingerprint):
-        raise HTTPException(409, "Публикация изменилась во время поиска. Повторите проверку.")
+    if generation != await asyncio.to_thread(lookup_generation):
+        raise HTTPException(409, "Публикация или поколение GoBGP изменились во время поиска. Повторите проверку.")
     return JSONResponse({
         "ok": True,
         "kind": kind,

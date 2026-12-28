@@ -174,6 +174,31 @@ function RouteSetDropdown({
   );
 }
 
+function AddressChanges({ item }: { item: RouteLookupResponse["addresses"][number] }) {
+  const change = item.comparison;
+  if (!change) return <p className="route-lookup-caveat">Нет данных для сравнения двух публикаций.</p>;
+  const title = {
+    added: "Появилось покрытие",
+    lost: "Адрес потерял покрытие",
+    excluded: "Покрытие исчезло, действует исключение",
+    same: "Префикс прежний",
+    uncovered: "Покрытия не было и нет",
+    aggregated: "Сеть укрупнена, адрес по-прежнему покрыт",
+    more_specific: "Выбран более точный префикс",
+  }[change.coverage];
+  return (
+    <details className="route-comparison">
+      <summary>{title}{change.owners_changed && " · изменились источники"}{change.communities_changed && " · изменилась Community"}</summary>
+      <span>Предыдущая публикация: {formatDate(change.previous_at)}</span>
+      <span>Префикс: {change.previous_prefix ?? "нет"} → {item.matches[0]?.prefix ?? "нет"}</span>
+      {change.previous_prefix && <>
+        <span>Прежние источники: {change.previous_owners?.map(owner => owner.title).join(", ") || "нет данных"}</span>
+        <span>Прежние Community: {change.previous_communities.join(", ") || "не заданы"}</span>
+      </>}
+    </details>
+  );
+}
+
 function PeerCheck({ auth, data }: { auth: AuthState; data: RouteLookupResponse }) {
   const prefixes = [...new Set(data.addresses.flatMap(row =>
     row.matches.filter(m => m.in_gobgp_rib).map(m => m.prefix)))];
@@ -555,6 +580,7 @@ export function RoutesPage({
                 {item.from_client && <strong>IP клиента · {item.server_answer == null ? "ответ DNS сервера неизвестен" :
                   item.server_answer ? "совпадает с DNS сервера" : "нет в текущем ответе DNS сервера"}</strong>}
                 {!item.from_client && item.server_answer && <span>DNS сервера</span>}
+                <AddressChanges item={item} />
                 {item.exclusion && <p className="route-lookup-caveat">Действует исключение: {item.exclusion}.</p>}
                 {item.last_seen && <p className="route-lookup-caveat">Последний ответ при сборе: {formatDate(item.last_seen)}.
                   {item.in_grace && " Адрес временно сохранён в кэше при смене ответа или сбое DNS."}</p>}
@@ -599,10 +625,10 @@ export function RoutesPage({
               </div>
             )}
             {lookupData.addresses.length > 0 && lookupData.addresses.every((item) => item.match_count === 0) && (
-              <p className="route-lookup-caveat">В последнем успешном наборе нет маршрута для этих адресов. Проверка VPN-пути через The333-BGP для них неприменима.</p>
+              <p className="route-lookup-caveat">В последнем успешном наборе нет маршрута для этих адресов. Фактическую таблицу MikroTik можно проверить отдельно.</p>
             )}
             {lookupData.addresses.some((item) => item.match_count > 0) && <p className="route-lookup-caveat">Пробник устанавливает только TCP-соединение с выбранным публичным IPv4:443 из контейнера Backend. Сервис может не принимать соединения на 443. Успех не доказывает приём маршрута MikroTik или выход LAN-клиента через VPN. {!lookupData.origin_available && "Исходный источник префикса в снимке не сохранён или не подтверждён."}</p>}
-            {lookupData.addresses.some((item) => item.matches.length > 0) && <RoutePathDiagnostics key={`${lookupData.normalized}|${lookupData.checked_at}`} lookup={lookupData} />}
+            {lookupData.addresses.length > 0 && <RoutePathDiagnostics key={`${lookupData.normalized}|${lookupData.checked_at}`} lookup={lookupData} />}
           </div>
         )}
       </section>

@@ -17,6 +17,7 @@ test("warns about stale routes but not intentionally disabled updates", async ({
     if (path === "/api/diagnostics") return route.fulfill({ json: {
       ok: true, app: "The333-BGP", time, gobgp_ready: true,
       gobgp_rib_count: 2, sources_count: 1,
+      source_declines: freshness === "stale" ? ["test-feed"] : [],
       route_freshness: {
         status: freshness, snapshot_updated_at: "2026-10-03T09:00:00Z",
         age_seconds: 10800, threshold_seconds: 5400,
@@ -47,10 +48,12 @@ test("warns about stale routes but not intentionally disabled updates", async ({
   const systemStatus = page.locator(".ops-status-card");
   await expect(systemStatus).toContainText("Свежесть маршрутов");
   await expect(systemStatus).toContainText("нет успешного применения 3 часа");
+  await expect(systemStatus).toContainText("Потери покрытия IPv4");
 
   freshness = "disabled";
   await page.reload();
   await expect(systemStatus).not.toContainText("Свежесть маршрутов");
+  await expect(systemStatus).not.toContainText("Потери покрытия IPv4");
 });
 
 test("compact polling, schedule, feed dates and correlated apply history", async ({ page, context }, testInfo) => {
@@ -67,6 +70,8 @@ test("compact polling, schedule, feed dates and correlated apply history", async
   } }));
   await context.route("**/backend/api/sources", route => route.fulfill({ json: {
     ok: true, sources: [{ name: "test-feed", type: "url", enabled: true, url: "https://example.com/list" }],
+    trends: { "test-feed": { at: time, previous_at: "2026-12-01T04:00:00Z", accepted: 500, coverage: 20000,
+      accepted_delta: 0, coverage_delta: -256, removed: 256, uncovered: 128, streak: 2, cached: false } },
     freshness: { "test-feed": { fetched_at: time, unchanged_since: time, last_modified: time } }, time
   } }));
   await context.route("**/backend/api/update-history", route => route.fulfill({ json: {
@@ -80,10 +85,14 @@ test("compact polling, schedule, feed dates and correlated apply history", async
   await expect(page.locator(".source-card")).toContainText("Без изменений с");
   await expect(page.locator(".source-card")).toContainText("По данным источника");
   await expect(page.locator(".source-observation")).toBeInViewport();
+  await page.getByText("Без покрытия: 128 IPv4").click();
+  await expect(page.locator(".source-card")).toContainText("Выбыло из источника: 256 IPv4");
   await expect(page.locator(".dashboard:has(.source-observation)")).toHaveCSS("opacity", "1");
   await page.screenshot({ path: testInfo.outputPath("observed-source.png") });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.locator(".source-observation").evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBeTruthy();
+  expect(await page.locator(".route-comparison").evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+  await page.locator(".source-card").screenshot({ path: testInfo.outputPath("source-changes-mobile.png") });
   await page.setViewportSize({ width: 1440, height: 1000 });
   await nav("История");
   await expect(page.locator(".history-entry").first()).toContainText("Изменения настроек: источники, модули");

@@ -11,7 +11,10 @@ test("path diagnostics distinguishes evidence and keeps pasted output local", as
       ok: true, kind: "domain", query: "example.com", normalized: "example.com", checked_at: new Date().toISOString(),
       snapshot_updated_at: new Date().toISOString(), snapshot_route_count: 1,
       dns_error: null, dns_truncated: false, origin_available: false, rib_checked: true, rib_error: null, publication_mode: "publishing",
-      addresses: [{ address: "1.1.1.42", probe_allowed: true, match_count: 1, matches: [{ prefix: "1.1.1.0/24", communities: [], in_gobgp_rib: true }] }],
+      addresses: [{ address: "1.1.1.42", probe_allowed: true, match_count: 1,
+        comparison: { previous_at: "2026-12-01T10:00:00Z", previous_prefix: "1.1.1.42/32", coverage: "aggregated",
+          previous_communities: ["64500:123:1"], previous_owners: null, communities_changed: true, owners_changed: null },
+        matches: [{ prefix: "1.1.1.0/24", communities: [], in_gobgp_rib: true }] }],
     } });
     return route.fulfill({ status: 503, body: "Unavailable in fixture" });
   });
@@ -20,6 +23,8 @@ test("path diagnostics distinguishes evidence and keeps pasted output local", as
   await page.getByRole("textbox", { name: "IP-адрес или домен" }).fill("example.com");
   await page.getByRole("button", { name: "Проверить", exact: true }).click();
   const diagnostic = page.locator(".path-diagnostics");
+  await page.getByText("Сеть укрупнена", { exact: false }).click();
+  await expect(page.locator(".route-comparison")).toContainText("1.1.1.42/32 → 1.1.1.0/24");
   await expect(diagnostic.locator("summary")).toBeVisible();
   await expect(diagnostic.getByRole("group", { name: "Этап диагностики" })).toHaveCount(0);
   await diagnostic.locator("summary").click();
@@ -33,7 +38,10 @@ test("path diagnostics distinguishes evidence and keeps pasted output local", as
   await routerOutput.fill('PrivateKey = fixture-not-a-real-key');
   await expect(routerOutput).toHaveValue("");
   await expect(diagnostic.getByRole("alert")).toContainText("секретами и удалён");
-  await routerOutput.fill('0 E name="the333-bgp-1" prefix-count=100\n0 DAb dst-address=1.1.1.0/24 routing-table=main gateway=172.18.0.2');
+  await expect(diagnostic).toContainText("1.1.1.42 in dst-address");
+  await routerOutput.fill('0 E name="the333-bgp-1" prefix-count=100\nTHE333_ROUTES 1.1.1.42 main\n0 DAb dst-address=1.1.1.0/24 routing-table=main gateway=172.18.0.2\n1 As dst-address=1.1.1.42/32 routing-table=main gateway=192.0.2.1\nTHE333_END');
+  await expect(diagnostic).toContainText("Более точный маршрут");
+  await diagnostic.screenshot({ path: testInfo.outputPath("path-winner.png") });
   await expect(diagnostic).toContainText("BGP-сессия в выводе established");
   await expect(diagnostic).toContainText("gateway=172.18.0.2");
   await diagnostic.getByLabel("Имя BGP connection", { exact: true }).fill("other-bgp");

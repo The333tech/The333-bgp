@@ -304,7 +304,7 @@ class DnsBudgetTests(unittest.TestCase):
             result = main.update_now()
         self.assertTrue(result["ok"])
         applied.assert_called_once()
-        saved.assert_called_once_with([prefix], {prefix: []})
+        saved.assert_called_once_with([prefix], {prefix: []}, [])
 
     def test_incomplete_dns_preserves_service_and_published_last_good(self):
         catalog = [{"id": "test", "providers": [

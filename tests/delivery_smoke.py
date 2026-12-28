@@ -188,6 +188,18 @@ def candidate_archive(directory, images, version, broken=False, base_archive=Non
 
 
 class QuietFiles(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/selected.tar.gz" and getattr(self.server, "interrupt_archive", False):
+            with (Path(self.directory) / "selected.tar.gz").open("rb") as stream:
+                self.send_response(200)
+                self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+                self.end_headers()
+                self.wfile.write(stream.read(128))
+            self.close_connection = True
+            self.server.interrupted = True
+            return
+        super().do_GET()
+
     def log_message(self, *_args):
         pass
 
@@ -240,9 +252,39 @@ class DeliverySmoke:
         self.ca = Path("/usr/local/share/ca-certificates/the333-delivery-test.crt")
         require(not self.ca.exists(), "test CA already exists")
         self.server = None
+        self.sibling = None
         self.completed = False
         self.password = "ci-delivery-" + secrets.token_hex(12)
         self.results = []
+
+    def start_sibling(self, image):
+        marker = secrets.token_hex(12)
+        config = self.temp / "sibling.json"
+        config.write_text(json.dumps({"services": {"control": {
+            "image": image, "pull_policy": "never", "network_mode": "none",
+            "read_only": True, "cap_drop": ["ALL"], "tmpfs": ["/tmp:mode=1777"],
+            "entrypoint": ["python", "-c"],
+            "command": ["import pathlib,time; pathlib.Path('/tmp/control').write_text('" + marker + "'); time.sleep(7200)"],
+        }}}))
+        self.sibling = ["docker", "compose", "-p", "sibling-" + marker, "-f", str(config)]
+        run(*self.sibling, "up", "-d", "--no-build")
+        for _ in range(30):
+            if run(*self.sibling, "exec", "-T", "control", "cat", "/tmp/control",
+                   capture=True, check=False).strip() == marker:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("sibling did not start")
+        self.sibling_id = run(*self.sibling, "ps", "-q", "control", capture=True).strip()
+        self.sibling_started = run("docker", "inspect", "-f", "{{.State.StartedAt}}", self.sibling_id, capture=True)
+        self.marker = marker
+
+    def check_sibling(self):
+        require(run(*self.sibling, "ps", "-q", "control", capture=True).strip() == self.sibling_id
+                and run("docker", "inspect", "-f", "{{.State.StartedAt}}", self.sibling_id,
+                        capture=True) == self.sibling_started
+                and run(*self.sibling, "exec", "-T", "control", "cat", "/tmp/control",
+                        capture=True).strip() == self.marker, "independent Compose service changed")
 
     def mark(self, name):
         self.results.append(name)
@@ -384,6 +426,7 @@ class DeliverySmoke:
             previous = published_baseline(releases, current if self.args.release_assets else "9000.1b")
         previous_archive, old_images = verified_previous(previous, previous_dir)
         api = self.install(previous_archive, old_images)
+        self.start_sibling(old_images["backend"])
         previous_core = environment_file(PROJECT / ".env").get("GOBGP_CORE_IMAGE_VERSION")
         self.images = upgrade_images(old_images, images, previous_core, target_core)
         api.call("/api/runtime-settings", {"route_auto_update": {"enabled": False}, "automatic_backup": {"enabled": False}}, method="PUT")
@@ -427,6 +470,17 @@ class DeliverySmoke:
         set_environment(old_limits)
         self.check_state(api, first)
         self.mark("insufficient disk: no containers restarted")
+        self.server.interrupt_archive = True
+        try:
+            self.update(second, "failed")
+        finally:
+            self.server.interrupt_archive = False
+        require(getattr(self.server, "interrupted", False), "archive transfer was not interrupted")
+        require(all(run("docker", "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", name, capture=True) == value
+                    for name, value in identities.items()), "interrupted download changed runtime")
+        self.check_state(api, first)
+        self.check_sibling()
+        self.mark("interrupted archive: previous runtime and independent Compose project intact")
         self.index(archive, second, corrupt=True)
         self.update(second, "failed")
         self.check_state(api, first)
@@ -450,12 +504,16 @@ class DeliverySmoke:
             'import json; from pathlib import Path; print(json.dumps([json.loads(p.read_text())["status"] for p in Path("/opt/the333-delivery-smoke/backups/.retention").glob("*.json")]))', capture=True))
         require("succeeded" in statuses, "rollback snapshot was not confirmed")
         self.mark("retry succeeds and rollback snapshot is confirmed")
+        self.check_sibling()
+        self.mark("independent Compose container identity, start time and file preserved")
         self.completed = True
 
     def close(self):
         try:
             self.remove_runtime()
         finally:
+            if self.sibling:
+                run(*self.sibling, "down", check=False)
             if self.server:
                 self.server.shutdown()
                 self.server.server_close()

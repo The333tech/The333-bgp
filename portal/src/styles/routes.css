@@ -181,6 +181,22 @@
   overflow-wrap: anywhere;
 }
 
+.route-comparison {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.route-comparison summary {
+  cursor: pointer;
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.route-comparison > span { display: block; margin-top: 3px; }
+
 .route-lookup-caveat {
   margin: 10px 0 0;
   color: var(--text-3);

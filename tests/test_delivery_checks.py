@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import io
 import json
 import os
 import ssl
@@ -10,12 +11,39 @@ from pathlib import Path
 from unittest.mock import patch
 
 from delivery_smoke import (
+    QuietFiles,
     DeliverySmoke, REPOSITORIES, candidate_archive, extract, fetch, published_baseline, upgrade_images, validate_refs,
     verify_release_assets,
 )
 
 
 class DeliveryCheckTests(unittest.TestCase):
+    def test_interrupted_fixture_advertises_full_size_but_closes_after_first_chunk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "selected.tar.gz").write_bytes(b"x" * 2048)
+            handler = object.__new__(QuietFiles)
+            handler.server = argparse.Namespace(interrupt_archive=True)
+            handler.directory = tmp
+            handler.path = "/selected.tar.gz"
+            handler.wfile = io.BytesIO()
+            handler.request_version = "HTTP/1.1"
+            handler.requestline = "GET /selected.tar.gz HTTP/1.1"
+            handler.do_GET()
+            headers, body = handler.wfile.getvalue().split(b"\r\n\r\n")
+            self.assertIn(b"Content-Length: 2048", headers)
+            self.assertEqual(len(body), 128)
+            self.assertTrue(handler.server.interrupted and handler.close_connection)
+
+    def test_sibling_must_keep_its_identity_start_time_and_marker(self):
+        fixture = object.__new__(DeliverySmoke)
+        fixture.sibling = ["docker", "compose", "-p", "sibling-test"]
+        fixture.sibling_id, fixture.sibling_started, fixture.marker = "id", "started", "marker"
+        with patch("delivery_smoke.run", side_effect=["id", "started", "marker"]):
+            fixture.check_sibling()
+        for result in (["new"], ["id", "later"], ["id", "started", "missing"]):
+            with patch("delivery_smoke.run", side_effect=result), self.assertRaises(RuntimeError):
+                fixture.check_sibling()
+
     def test_upgrade_pins_only_the_core_when_revision_is_preserved(self):
         old = {name: repository + "@sha256:" + "a" * 64 for name, repository in REPOSITORIES.items()}
         new = {name: repository + "@sha256:" + "b" * 64 for name, repository in REPOSITORIES.items()}
