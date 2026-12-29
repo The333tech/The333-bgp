@@ -112,6 +112,21 @@ def main():
             raise RuntimeError("Backup was not created")
         inner("restart", "the333-gobgp-core")
         wait_until(lambda: backend(f"import app.main as m; print(m.gobgp_rib_count() == {args.prefixes})") == "True", seconds=300)
+        services = ("the333-portal", "the333-bgp-backend", "the333-gobgp-core")
+
+        def boot_without_wan():
+            inner("stop", *services)
+            inner("start", *reversed(services))
+            wait_until(lambda: backend("import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=3).status)") == "200")
+            wait_until(lambda: "<!doctype html>" in inner("exec", "the333-portal", "wget", "-qO-", "http://127.0.0.1:8080/").lower())
+
+        boot_without_wan()
+        wait_until(lambda: backend(f"import app.main as m; print(len(m.gobgp_current_prefixes()) == {args.prefixes} "
+                                   "and m.read_json(m.STATUS_FILE, {}).get('startup_restore_ok') is True)") == "True", seconds=300)
+        backend("import app.main as m; assert m.pause_publication()['mode'] == 'paused'")
+        boot_without_wan()
+        backend("import app.main as m; assert m.publication_is_paused() and not m.gobgp_current_prefixes(); "
+                "assert m.gobgp_peer_inventory() == {'192.0.2.1': 2}")
         backend("import json; import zipfile; import app.main as m; "
                 "s=m.read_json(m.LAST_GOOD_SNAPSHOT_FILE, {}); assert s.get('origins'); "
                 "p=next(m.SYSTEM_BACKUP_DIR.glob('*.zip')); "
@@ -128,7 +143,8 @@ def main():
         print(json.dumps({"ok": True, "cpu": 1, "memory_limit_bytes": 1024**3, "memory_peak_bytes": peak,
                           "memory_current_bytes": current,
                           "prefixes": args.prefixes, "runtime_seconds": round(time.monotonic() - started, 1),
-                          "images": images, "checks": ["health", "portal", "publication", "backup", "core-restart-restore", "no-oom"],
+                          "images": images, "checks": ["health", "portal", "publication", "backup", "core-restart-restore",
+                                                      "offline-cold-restore", "offline-cold-pause", "no-oom"],
                           "scope": "containers-and-nested-docker-not-complete-linux-vm"}, indent=2))
     finally:
         if created:

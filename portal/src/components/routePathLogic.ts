@@ -57,25 +57,90 @@ export function analyseClientDns(raw: string, host: string, serverAddresses: str
   return observation("ok", "Адреса IPv4 клиента входят в ответ сервера. Это не проверка выхода через VPN.", time);
 }
 
-export function buildRouterPathCommands(prefix: string, connection: string, table: string): string {
-  const parts = prefix.split("/");
-  if (!isIpv4(parts[0]) || !/^\d{1,2}$/.test(parts[1] ?? "") || Number(parts[1]) > 32 || parts.length !== 2
-      || !safeName(connection) || !safeName(table)) throw new Error("Проверьте префикс, имя BGP connection и таблицу.");
+function ipv4Number(ip: string): number | null {
+  if (ip !== ip.trim() || !isIpv4(ip) || /(?:^|\.)0\d/.test(ip)) return null;
+  return ip.split(".").reduce((n, octet) => n * 256 + Number(octet), 0);
+}
+
+function lengthFor(prefix: string, address: string): number | null {
+  const match = /^([\d.]+)\/(0|[1-9]\d?)$/.exec(prefix);
+  if (!match || Number(match[2]) > 32) return null;
+  const ip = ipv4Number(address), network = ipv4Number(match[1]);
+  const size = 2 ** (32 - Number(match[2]));
+  return ip !== null && network !== null && network % size === 0 && ip >= network && ip < network + size
+    ? Number(match[2]) : null;
+}
+
+export function buildRouterPathCommands(prefix: string, connection: string, table: string, address = prefix.split("/")[0]): string {
+  if (ipv4Number(address) === null || (prefix && lengthFor(prefix, address) === null)
+      || !safeName(connection) || !safeName(table)) throw new Error("Проверьте префикс, IP, имя BGP connection и таблицу.");
   const pattern = `^${connection.replaceAll(".", "\\\\.")}(-[0-9]+)?$`;
   return [
     "/system/clock/print",
     `/routing/bgp/session/print where name~"${pattern}"`,
-    `/ip/route/print detail where dst-address="${prefix}" and routing-table="${table}"`,
-    "# В WinBox проверьте gateway и активность маршрута; E у BGP session означает established.",
+    `:put "THE333_ROUTES ${address} ${table}"`,
+    `/ip/route/print detail without-paging where ${address} in dst-address and routing-table="${table}"`,
+    ':put "THE333_END"',
   ].join("\n");
 }
 
-export function analyseRouterPath(raw: string, prefix: string, connection: string, table: string): PathObservation[] {
+function bestRoute(raw: string, address: string, prefix: string, table: string): PathObservation {
+  const incomplete = observation("unknown", "Нужен полный вывод для выбранного IP и таблицы, от THE333_ROUTES до THE333_END.");
+  const lines = raw.split(/\r?\n/).map(line => line.trim());
+  const start = lines.indexOf("THE333_ROUTES " + address + " " + table);
+  const end = lines.indexOf("THE333_END");
+  if (start < 0 || end <= start || lines.filter(l => /^THE333_(?:ROUTES|END)\b/.test(l)).length !== 2) return incomplete;
+  const body = lines.slice(start + 1, end).filter(l => !l.startsWith("[") && !l.startsWith(":put ")).join("\n");
+  if (/syntax error|failure:|bad command|expected end|-- more|^\s*\.{3}/im.test(body)) return incomplete;
+  const routes = [];
+  const rows = body.replace(/;;;[^\r\n]*/g, "").split(/(?=^\d+\s)/m);
+  for (const row of rows) {
+    if (!/^\d+\s/.test(row)) {
+      if (/dst-address=/.test(row)) return incomplete;
+      continue;
+    }
+    const flags = row.match(/^\d+\s+([A-Za-z+* \t]*?)\s*dst-address=/)?.[1];
+    if (flags === undefined) return incomplete;
+    const dst = row.match(/(?:^|\s)dst-address="?([^\s"]+)/)?.[1];
+    const rt = row.match(/(?:^|\s)routing-table="?([^\s"]+)/)?.[1];
+    if (!dst || !rt || row.match(/\bdst-address=/g)?.length !== 1) return incomplete;
+    if (rt !== table) continue;
+    const length = lengthFor(dst, address);
+    if (length === null) return incomplete;
+    if (/[XIFU]/.test(flags) || /\bactive=(no|false)\b/.test(row)) continue;
+    if (!flags.includes("A") && !/\bactive=(yes|true)\b/.test(row)) continue;
+    const gateway = row.match(/\s(?:immediate-gw)="?([^\s"]+)/)?.[1] || row.match(/\sgateway="?([^\s"]+)/)?.[1];
+    const drop = flags.includes("B") || /(?:^|\s)(?:type=)?(?:blackhole|unreachable|prohibit)(?:=yes)?(?:\s|$)/.test(row);
+    routes.push({ dst, length, flags, gateway, drop });
+  }
+  routes.sort((a, b) => b.length - a.length);
+  const best = routes[0];
+  if (!best) return observation("unknown", "В выводе нет активного пути для этого IP в выбранной таблице.");
+  const label = address + " в таблице " + table + ": " + best.dst;
+  if (best.flags.includes("+") || routes[1]?.length === best.length || best.gateway?.includes(",")) {
+    return observation("unknown", label + ". Несколько равнозначных путей (ECMP). Конкретный шлюз не определён.");
+  }
+  if (best.drop) return observation("bad", label + ". Маршрут отбрасывает трафик.");
+  if (!best.gateway) return incomplete;
+  const detail = label + " через " + best.gateway + ".";
+  if (best.dst !== prefix) {
+    const expected = lengthFor(prefix, address);
+    return observation("warn", detail + (expected === null ? " В снимке BGP нет покрытия."
+      : best.length > expected ? " Более точный маршрут имеет приоритет над " + prefix + "."
+        : " Ожидаемый маршрут " + prefix + " не выбран."));
+  }
+  if (!best.flags.includes("b")) return observation("warn", detail + " Источник BGP не подтверждён.");
+  return observation("ok", detail + " Путь BGP в этой таблице. Выбор таблицы клиентом, конкретный пир и VPN не проверены.");
+}
+
+export function analyseRouterPath(raw: string, prefix: string, connection: string, table: string, address?: string): PathObservation[] {
   if (!raw.trim()) return [observation("unknown", "BGP-сессия на MikroTik не измерена."), observation("unknown", "Маршрут на MikroTik не измерен.")];
   if (!safeInput(raw)) return [observation("bad", "Вывод слишком большой или содержит признаки секретов.")];
+  // RouterOS may omit row numbers on dynamic routes.
+  raw = raw.replace(/^[ \t]*([A-Za-z+*]+(?:[ \t]+[A-Za-z+*]+)*)[ \t]+(?=dst-address=)/gm, "0 $1 ");
   const escaped = connection.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const expected = new RegExp(`^${escaped}(?:-[0-9]+)?$`);
-  const blocks = raw.split(/(?=^[ \t]*\d+[ \t]+(?:[A-Za-z+*]+[ \t]+)?(?:;;;|name=|dst-address=))/m);
+  const blocks = raw.split(/(?=^[ \t]*\d+[ \t]+(?:[A-Za-z+* ]+[ \t]+)?(?:;;;|name=|dst-address=))/m);
   const sessions = blocks.filter(block => {
     const name = block.replace(/;;;[^\r\n]*/g, "").match(/(?:^|\s)name="?([^\s"]+)/)?.[1];
     return name && expected.test(name) && !/\bdst-address=/.test(block);
@@ -90,16 +155,17 @@ export function analyseRouterPath(raw: string, prefix: string, connection: strin
       bgp = observation("ok", `BGP-сессия в выводе established${count ? `; prefix-count=${count}` : ""}. Приём конкретного префикса проверяется отдельно.`);
     }
   }
-  const routeBlocks = blocks.map(block => block.replace(/;;;[^\r\n]*/g, ""))
-    .filter(block => block.match(/\bdst-address=([^\s]+)/)?.[1].replaceAll('"', "") === prefix);
-  const routes = routeBlocks.filter(block => block.match(/\brouting-table="?([^\s"]+)/)?.[1] === table);
-  const active = routes.filter(block => !/^[ \t]*\d+[ \t]+[A-Za-z+*]*[XI][A-Za-z+*]*\s/m.test(block)
-    && (/^[ \t]*\d+[ \t]+[A-Za-z+*]*A[A-Za-z+*]*\s/m.test(block) || /\bactive=(?:yes|true)\b/.test(block)));
-  const gateways = active.map(block => block.match(/(?:^|\s)gateway="?([^\s"]+)/)?.[1]).filter(Boolean);
-  const route = active.length === 1 && gateways.length === 1
-    ? observation("ok", `Префикс ${prefix} активен в ${table}; gateway=${gateways[0]}. Правильность gateway и policy routing подтвердите по своей схеме.`)
-    : observation("unknown", "Не найден однозначный активный маршрут выбранного префикса/таблицы. Это не доказательство отсутствия маршрута.");
-  return [bgp, route];
+  const exact = blocks.map(block => block.replace(/;;;[^\r\n]*/g, ""))
+    .filter(block => block.match(/\bdst-address="?([^\s"]+)/)?.[1] === prefix
+      && block.match(/\brouting-table="?([^\s"]+)/)?.[1] === table
+      && !/^[ \t]*\d+[ \t]+[A-Za-z+* ]*[XIFU][A-Za-z+* ]*\s/m.test(block)
+      && !/\bactive=(no|false)\b/.test(block)
+      && (/^[ \t]*\d+[ \t]+[A-Za-z+* ]*A[A-Za-z+* ]*\s/m.test(block) || /\bactive=(yes|true)\b/.test(block)));
+  const gateway = exact.length === 1 && exact[0].match(/(?:^|\s)gateway="?([^\s"]+)/)?.[1];
+  const route = gateway && /^\s*\d+\s+[A-Za-z* ]*b[A-Za-z* ]*\s/m.test(exact[0])
+    ? observation("ok", "BGP-префикс " + prefix + " активен в " + table + "; gateway=" + gateway + ". Приём от конкретного пира не подтверждён.")
+    : observation("unknown", "Единственный активный BGP-маршрут ожидаемой сети не подтверждён.");
+  return [bgp, ...(prefix ? [route] : []), ...(address ? [bestRoute(raw, address, prefix, table)] : [])];
 }
 
 export function buildAwgSampleCommands(iface: string, container: string): string {

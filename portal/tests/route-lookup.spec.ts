@@ -93,7 +93,7 @@ test("distinguishes client DNS, exclusions and IPv6 without probing", async ({ p
   expect(calls.filter(path => /lookup|probe|peer/.test(path))).toEqual(["/api/routes/lookup"]);
 });
 
-test("does not offer a TCP probe or router checks without a matching route", async ({ page, context }) => {
+test("can inspect the router table without falsely offering BGP export or a TCP probe", async ({ page, context }) => {
   await context.route("**/backend/**", async (route) => {
     const path = new URL(route.request().url()).pathname.replace("/backend", "");
     if (path === "/auth/session") return route.fulfill({ json: {
@@ -114,7 +114,16 @@ test("does not offer a TCP probe or router checks without a matching route", asy
   const panel = page.getByRole("region", { name: "Проверка адреса по маршрутам" });
   await panel.getByRole("textbox", { name: "IP-адрес или домен" }).fill("8.8.8.8");
   await panel.getByRole("button", { name: "Проверить", exact: true }).click();
-  await expect(panel).toContainText("Проверка VPN-пути через The333-BGP для них неприменима");
+  await expect(panel).toContainText("В последнем успешном наборе нет маршрута");
+  await expect(panel).toContainText("Нет данных для сравнения двух публикаций");
   await expect(panel.getByRole("button", { name: "Проверить TCP/443" })).toHaveCount(0);
   await expect(panel).not.toContainText("Дальше на MikroTik");
+  await expect(panel.getByRole("button", { name: "Выбрать пир" })).toHaveCount(0);
+  const wizard = panel.locator(".path-diagnostics");
+  await wizard.locator("summary").click();
+  await wizard.getByRole("button", { name: "2. MikroTik" }).click();
+  await expect(wizard).toContainText("8.8.8.8 in dst-address");
+  await wizard.getByRole("textbox", { name: "Вывод BGP и маршрута" }).fill(
+    "THE333_ROUTES 8.8.8.8 main\n0 As dst-address=0.0.0.0/0 routing-table=main gateway=192.0.2.1\nTHE333_END");
+  await expect(wizard).toContainText("В снимке BGP нет покрытия");
 });

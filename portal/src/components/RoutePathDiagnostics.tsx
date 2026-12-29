@@ -63,7 +63,8 @@ export function RoutePathDiagnostics({ lookup }: { lookup: RouteLookupResponse }
   const [open, setOpen] = useState(false);
   const [step, setStep] = useState(0);
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
-  const candidates = lookup.addresses.flatMap(item => item.matches.map(match => ({ address: item.address, prefix: match.prefix })));
+  const candidates = lookup.addresses.flatMap(item =>
+    (item.matches.length ? item.matches.map(match => match.prefix) : [""]).map(prefix => ({ address: item.address, prefix })));
   const [selected, setSelected] = useState(0);
   const [connection, setConnection] = useState("the333-bgp");
   const [table, setTable] = useState("main");
@@ -82,7 +83,7 @@ export function RoutePathDiagnostics({ lookup }: { lookup: RouteLookupResponse }
   }, [open]);
 
   const chosen = candidates[selected];
-  const routerCommands = commandsOrError(() => buildRouterPathCommands(chosen?.prefix ?? "", connection, table));
+  const routerCommands = commandsOrError(() => buildRouterPathCommands(chosen?.prefix ?? "", connection, table, chosen?.address));
   const awgCommands = commandsOrError(() => buildAwgSampleCommands(iface, container));
   const dnsCommands = lookup.kind === "domain" ? commandsOrError(() => buildClientDnsCommands(lookup.normalized)) : null;
 
@@ -137,23 +138,23 @@ export function RoutePathDiagnostics({ lookup }: { lookup: RouteLookupResponse }
             <p>PowerShell на Windows LAN-клиенте. Используется его системный DNS; DNS-over-HTTPS в браузере может дать другой ответ.</p>
             <Commands text={dnsCommands.text} label="Команды DNS клиента" />
             {output("dns", "Вывод DNS клиента")}
-            <Observation value={analyseClientDns(inputs.dns, lookup.normalized, lookup.addresses.map(item => item.address), now)} />
+            <Observation value={analyseClientDns(inputs.dns, lookup.normalized, lookup.addresses.filter(item => item.server_answer === true || (item.server_answer === undefined && !item.from_client)).map(item => item.address), now)} />
           </> : <p>{dnsCommands?.error || "Для IP-адреса DNS не нужен. Для проверки DNS выполните поиск домена."}</p>}
         </section>}
 
         {step === 1 && <section aria-label="Маршрут на MikroTik">
-          <h3>BGP-сессия и конкретный префикс</h3>
+          <h3>BGP-сессия и маршрут к IP</h3>
           <div className="path-diagnostics-fields">
             <label>Адрес и префикс<select value={selected} onChange={event => { setSelected(Number(event.target.value)); clearRouter(); clearAwg(); }}>
-              {candidates.map((candidate, index) => <option key={`${candidate.address}-${candidate.prefix}`} value={index}>{candidate.address} · {candidate.prefix}</option>)}
+              {candidates.map((candidate, index) => <option key={`${candidate.address}-${candidate.prefix}`} value={index}>{candidate.address} · {candidate.prefix || "нет в снимке"}</option>)}
             </select></label>
             <label>Имя BGP connection<input value={connection} maxLength={64} onChange={event => { setConnection(event.target.value); clearRouter(); }} /></label>
             <label>Таблица маршрутов<input value={table} maxLength={64} onChange={event => { setTable(event.target.value); clearRouter(); }} /></label>
           </div>
-          <p>В терминале WinBox на RouterOS 7. Флаг E у BGP session означает established, не Error. Активный маршрут должен иметь gateway вашего VPN по принятой схеме.</p>
+          <p>Вставьте весь вывод из WinBox (RouterOS 7), включая THE333_ROUTES и THE333_END. Флаг E означает установленную сессию. Правила маршрутизации могут направить трафик клиента в другую таблицу.</p>
           {routerCommands.error ? <p className="path-diagnostics-error" role="alert">{routerCommands.error}</p> : <Commands text={routerCommands.text} label="Команды MikroTik: только чтение" />}
           {output("router", "Вывод BGP и маршрута")}
-          {!routerCommands.error && analyseRouterPath(inputs.router, chosen?.prefix ?? "", connection, table).map((value, index) => <Observation key={index} value={value} />)}
+          {!routerCommands.error && analyseRouterPath(inputs.router, chosen?.prefix ?? "", connection, table, chosen?.address).map((value, index) => <Observation key={index} value={value} />)}
           {routerPasted !== null && <p className="path-diagnostics-time">Вставлено: {timestamp(routerPasted)}. Это не время измерения на роутере. {now - routerPasted > 300 && "Вывод старше 5 минут; проверьте состояние повторно."}</p>}
         </section>}
 

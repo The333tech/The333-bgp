@@ -81,6 +81,51 @@ test("RouterOS: E is established, but route receipt is independent", () => {
   assert.equal(router("no such item")[1].tone, "unknown");
 });
 
+test("RouterOS detail: unnumbered dynamic entries, continued attributes and default route", () => {
+  const raw = [
+    "THE333_ROUTES 198.51.100.19 main",
+    "Flags: D - dynamic; X - disabled, I - inactive, A - active;",
+    "c - connect, s - static, r - rip, b - bgp, o - ospf, i - is-is, d - dhcp, v - vpn, m - modem, y - bgp-mpls-vpn;",
+    "H - hw-offloaded; + - ecmp",
+    "   DAd   dst-address=0.0.0.0/0 routing-table=main gateway=192.0.2.2",
+    "         immediate-gw=192.0.2.2%wan distance=2 scope=30",
+    "         target-scope=10 vrf-interface=wan",
+    "   DAb   dst-address=198.51.100.0/24 routing-table=main gateway=192.0.2.1",
+    "         immediate-gw=192.0.2.1%vpn distance=20 scope=40",
+    "         target-scope=30",
+    "THE333_END",
+  ].join("\r\n");
+  const [session, network, path] = analyseRouterPath(raw, "198.51.100.0/24", "bgp", "main", "198.51.100.19");
+  assert.equal(session.tone, "unknown");
+  assert.equal(network.tone, "ok");
+  assert.equal(path.tone, "ok");
+  assert.match(path.text, /192\.0\.2\.1%vpn/);
+});
+
+test("RouterOS: the active aggregate and the winning route can differ", () => {
+  const command = buildRouterPathCommands("1.1.1.0/24", "bgp", "main", "1.1.1.1");
+  assert.match(command, /where 1\.1\.1\.1 in dst-address and routing-table="main"/);
+  assert.throws(() => buildRouterPathCommands("1.1.1.0/24", "bgp", "main", "2.2.2.2"));
+  const base = " DAb dst-address=1.1.1.0/24 routing-table=main gateway=10.0.0.1 immediate-gw=10.0.0.2%lan\n";
+  const host = "1 As dst-address=1.1.1.1/32 routing-table=main gateway=10.0.0.3\n";
+  const check = (rows, end = "THE333_END", prefix = "1.1.1.0/24") =>
+    analyseRouterPath("THE333_ROUTES 1.1.1.1 main\n" + rows + end, prefix, "bgp", "main", "1.1.1.1");
+  assert.equal(check(base + host)[1].tone, "ok");
+  assert.equal(check(base + host)[2].tone, "warn");
+  assert.match(check(base + host)[2].text, /1\.1\.1\.1\/32.*10\.0\.0\.3/);
+  assert.match(check(base)[2].text, /10\.0\.0\.2%lan/);
+  for (const extra of [host.replace("As", "Is"), host.replace("main", "vpn"), host.replace("As", "Xs")])
+    assert.equal(check(base + extra)[2].tone, "ok");
+  assert.equal(check(base.replace("DAb", "As"))[1].tone, "unknown");
+  assert.equal(check(base.replace("DAb", "As"))[2].tone, "warn");
+  assert.equal(check(host.replace("As", "AsB"))[2].tone, "bad");
+  assert.equal(check(host.replace("1.1.1.1/32", "0.0.0.0/0"))[2].tone, "warn");
+  assert.equal(check(host, "THE333_END", "")[1].tone, "warn");
+  for (const rows of [base + base, base.replace("DAb", "DAb+"), base + "1 As dst-address=1.1.1.", base + "...", base + "failure: bad", base.replace("main", "vpn")])
+    assert.equal(check(rows)[2].tone, "unknown");
+  assert.equal(check(base, "")[2].tone, "unknown");
+});
+
 test("diagnostic inputs reject secrets and oversized output", () => {
   for (const secret of ["PrivateKey = hidden", "private key: hidden", "PresharedKey=hidden", "HeaderProtectionKey=hidden", "tcp-md5-key=hidden", "password: hidden", "-----BEGIN OPENSSH PRIVATE KEY-----"]) {
     assert.equal(containsSensitiveOutput(secret), true);

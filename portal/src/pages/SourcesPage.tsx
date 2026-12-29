@@ -5,9 +5,13 @@ import { IconCheck, IconEdit, IconX } from "@tabler/icons-react";
 import { type AuthState, apiFetch } from "../api/client";
 import { ModulePreview, reviewPayload } from "../components/RouteTasks";
 import type { ServiceApplyPreviewResponse, PortalData, SourcePreviewResponse, ManualSourceResponse } from "../types/portal";
-import { formatDate } from "../lib/format";
+import { formatCount, formatDate } from "../lib/format";
 import { InfoTip, HelpButton } from "../components/ui/Hints";
 import { MetricCard } from "../components/ui/Cards";
+
+function delta(value?: number) {
+  return value == null ? "" : " (" + (value > 0 ? "+" : "") + formatCount(value) + ")";
+}
 
 function sourceTypeLabel(type: string): string {
   if (type === "url") return "URL";
@@ -275,6 +279,7 @@ export function SourcesPage({
             const staticCount = source.prefixes?.length ?? 0;
             const value = source.url ?? `${staticCount} CIDR · ${manualCount} ручных строк`;
             const freshness = data.sources?.freshness?.[source.name];
+            const trend = data.sources?.trends?.[source.name];
 
             return (
               <article className={`source-card ${source.enabled ? "selected enabled" : ""}`} key={source.name}>
@@ -317,6 +322,21 @@ export function SourcesPage({
                         {freshness.last_modified && <span>По данным источника: {formatDate(freshness.last_modified)}</span>}</>
                         : "Нет данных об успешной загрузке"}
                     </div>}
+                    {trend && (
+                      <details className="route-comparison">
+                        <summary>{trend.cached ? "В публикации есть данные из кэша"
+                          : trend.uncovered ? "Без покрытия: " + formatCount(trend.uncovered) + " IPv4"
+                          : "Охват: " + formatCount(trend.coverage) + " IPv4" + delta(trend.coverage_delta)}</summary>
+                        <span>Публикация: {formatDate(trend.at)}</span>
+                        <span>Принято сетей: {formatCount(trend.accepted)}{delta(trend.accepted_delta)}</span>
+                        <span>Адресов в источнике: {formatCount(trend.coverage)}{delta(trend.coverage_delta)}</span>
+                        {trend.previous_at ? <>
+                          <span>Сравнение с {formatDate(trend.previous_at)}</span>
+                          <span>Выбыло из источника: {formatCount(trend.removed ?? 0)} IPv4. Из них потеряли покрытие в публикации: {formatCount(trend.uncovered ?? 0)}.</span>
+                          {trend.streak >= 2 && <strong>Потери покрытия подряд: {trend.streak}</strong>}
+                        </> : <span>Для сравнения нужны две публикации без кэша с одинаковыми настройками источника.</span>}
+                      </details>
+                    )}
                   </div>
                 </div>
 

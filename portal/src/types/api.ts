@@ -48,6 +48,7 @@ export type DiagnosticsResponse = {
     threshold_seconds: number;
   };
   sources_count: number | null;
+  source_declines?: string[];
   advertised_routes_summary?: {
     count: number;
     first_20: string[];
@@ -80,6 +81,11 @@ export type SourceItem = {
 export type SourcesResponse = {
   ok: boolean;
   sources: SourceItem[];
+  trends?: Record<string, {
+    at: string; accepted: number; coverage: number; cached: boolean; streak: number;
+    previous_at?: string; accepted_delta?: number; coverage_delta?: number;
+    removed?: number; uncovered?: number;
+  }>;
   freshness?: Record<string, { fetched_at: string; unchanged_since: string; last_modified?: string | null } | null>;
   time: string;
 };
@@ -244,6 +250,15 @@ export type RouteLookupResponse = {
     probe_allowed?: boolean;
     from_client?: boolean;
     server_answer?: boolean | null;
+    comparison?: {
+      previous_at: string;
+      previous_prefix: string | null;
+      coverage: "added" | "lost" | "excluded" | "same" | "uncovered" | "aggregated" | "more_specific";
+      previous_communities: string[];
+      previous_owners: Array<{ kind: "source" | "service"; id: string; title: string }> | null;
+      owners_changed: boolean | null;
+      communities_changed: boolean | null;
+    } | null;
     exclusion?: string | null;
     last_seen?: string | null;
     in_grace?: boolean;

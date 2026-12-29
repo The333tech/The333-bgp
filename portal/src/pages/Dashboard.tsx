@@ -280,6 +280,15 @@ ${disk?.update_budget_mode === "adaptive" ? "Точный объём прове�
   };
   const readyErrors = (ready?.errors ?? []).map((error) => readyMessages[error] ?? error);
   const routeFreshness = diagnostics?.route_freshness;
+  const declines = diagnostics?.source_declines ?? [];
+  if (declines.length) {
+    statusItems.push({
+      label: "Потери покрытия IPv4",
+      detail: "Источников: " + declines.length + " · несколько сборов подряд",
+      tone: "warn",
+      help: "Часть адресов выбыла из списка и больше не покрыта другими маршрутами. Проверьте изменения в разделе «Источники маршрутов»: " + declines.join(", ") + ". Это не обязательно ошибка.",
+    });
+  }
 
   if (routeFreshness?.status === "stale") {
     statusItems.push({
