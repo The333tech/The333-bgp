@@ -106,7 +106,7 @@ class Docker:
             used.add(self.run("container", "inspect", "--format", "{{.Image}}", identifier).strip())
         return used
 
-    def current_images(self, project: Path) -> list[dict]:
+    def current_images(self, project: Path, *, product_version: str | None = None) -> list[dict]:
         config = json.loads(self.run("compose", "--project-directory", str(project),
                                      "-f", str(project / "docker-compose.yml"),
                                      "-f", str(project / "docker-compose.portal.yml"), "config", "--format", "json"))
@@ -118,6 +118,10 @@ class Docker:
             container = json.loads(self.run("container", "inspect", "--format",
                 '{"image":{{json .Image}},"reference":{{json .Config.Image}},"labels":{{json .Config.Labels}}}', service))
             labels = container.get("labels") or {}
+            # Core may deliberately retain the previous release's pinned digest.
+            if (product_version is not None and index != 0
+                    and labels.get("org.opencontainers.image.version") != product_version):
+                raise StorageError("backend or portal version differs from VERSION")
             if (labels.get("com.docker.compose.service") != service
                     or labels.get("com.docker.compose.project.working_dir") != str(project)
                     or container["reference"] != reference):

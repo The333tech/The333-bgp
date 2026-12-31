@@ -380,8 +380,10 @@ class UpdateCoordinationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "status check failed"):
                 recover_operation(self.root, dict(os.environ))
         self.assertEqual(read_state(self.directory)["status"], "recovery_required")
-        with patch("app.update_runner.subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
+        with patch("app.update_runner.subprocess.run", return_value=subprocess.CompletedProcess([], 0)), \
+                patch("app.update_runner.verify_images") as verify:
             result = recover_operation(self.root, dict(os.environ))
+        verify.assert_called_once_with(self.root, "0.85b")
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(result["stage"], "verified_recovery")
 
@@ -404,7 +406,8 @@ class UpdateCoordinationTests(unittest.TestCase):
         write_state(self.directory, {"status": "running", "request_id": "f" * 32,
                                      "previous_version": "0.84.1b", "version": "",
                                      "mutated": False, "history": []})
-        with patch("app.update_runner.subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
+        with patch("app.update_runner.subprocess.run", return_value=subprocess.CompletedProcess([], 0)), \
+                patch("app.update_runner.verify_images"):
             result = recover_operation(self.root, dict(os.environ))
         self.assertEqual(result["status"], "failed")
 

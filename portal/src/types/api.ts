@@ -113,9 +113,16 @@ export type UpdateHistoryRecord = {
   error: string | null;
 };
 
+export type RecoveryEvent = {
+  time: string;
+  code: string;
+  actions: string[];
+};
+
 export type UpdateHistoryResponse = {
   ok: boolean;
   history: UpdateHistoryRecord[];
+  recovery?: RecoveryEvent[];
   count: number;
   file: string;
   time: string;

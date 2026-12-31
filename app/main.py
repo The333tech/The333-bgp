@@ -35,7 +35,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 from app import dns_resolver
-from app.maintenance import ACTIVE_STATUSES, MaintenanceBusy, mutation_lease, read_state
+from app.maintenance import ACTIVE_STATUSES, MaintenanceBusy, mutation_lease, read_state, recovery_history
 from app.route_schedule import RouteSchedule
 from app.update_failures import public_failure
 from app.update_storage import RESERVE as UPDATE_DISK_RESERVE, configured_floor, filesystem_reserve
@@ -3572,6 +3572,9 @@ def job_age_seconds(job: dict[str, Any]) -> float | None:
 def read_host_updater_result(job_id: str) -> dict[str, Any] | None:
     if not re.fullmatch(r"[0-9a-f]{32}", job_id):
         return None
+    state = read_state(MAINTENANCE_DIR)
+    if state.get("request_id") == job_id and state.get("stage") == "verified_recovery":
+        return state
     result_dir = HOST_UPDATER_RESULT_DIR.resolve()
     result_path = (result_dir / f"{job_id}.json").resolve()
     try:
@@ -5498,6 +5501,7 @@ def api_update_history(_: str = Depends(require_auth)) -> JSONResponse:
         {
             "ok": True,
             "history": history,
+            "recovery": recovery_history(MAINTENANCE_DIR),
             "count": len(history),
             "file": str(UPDATE_HISTORY_FILE),
             "time": now_iso(),
