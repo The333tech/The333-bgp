@@ -112,15 +112,21 @@ def published_baseline(releases, target):
     return eligible[max(eligible)]
 
 
-def verified_previous(version, destination):
+def verified_previous(version, destination, releases=None):
     require(bool(re.fullmatch(r"[0-9]+(?:\.[0-9]+)*b?", version)), "invalid previous version")
-    release = json.loads(fetch(f"https://api.github.com/repos/The333tech/The333-bgp/releases/tags/v{version}"))
+    if releases is None:
+        releases = [json.loads(fetch(f"https://api.github.com/repos/The333tech/The333-bgp/releases/tags/v{version}"))]
+    matches = [r for r in releases if r.get("tag_name") == f"v{version}" and not r.get("draft")]
+    require(len(matches) == 1, "expected one published predecessor")
+    release = matches[0]
     assets = {item["name"]: item for item in release["assets"]}
     name = f"the333-bgp-v{version}.tar.gz"
     for filename in (name, "update-manifest.json"):
         asset = assets[filename]
         require(bool(re.fullmatch(r"sha256:[a-f0-9]{64}", asset.get("digest", ""))), "published asset digest missing")
-        data = fetch(asset["browser_download_url"])
+        url = f"https://github.com/The333tech/The333-bgp/releases/download/v{version}/{filename}"
+        require(asset["browser_download_url"] == url, "unexpected published asset URL")
+        data = fetch(url)
         require("sha256:" + hashlib.sha256(data).hexdigest() == asset["digest"], "published asset checksum mismatch")
         (destination / filename).write_bytes(data)
     manifest = json.loads((destination / "update-manifest.json").read_text())
@@ -420,11 +426,13 @@ class DeliverySmoke:
         previous_dir = self.temp / "previous"
         previous_dir.mkdir()
         previous = self.args.previous_release
+        releases = json.loads(self.args.releases_file.read_bytes()) if self.args.releases_file else None
         if not previous:
-            releases = json.loads(fetch("https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=100"))
+            if releases is None:
+                releases = json.loads(fetch("https://api.github.com/repos/The333tech/The333-bgp/releases?per_page=100"))
             # Candidate checks use a synthetic higher version, so the current release is eligible.
             previous = published_baseline(releases, current if self.args.release_assets else "9000.1b")
-        previous_archive, old_images = verified_previous(previous, previous_dir)
+        previous_archive, old_images = verified_previous(previous, previous_dir, releases)
         api = self.install(previous_archive, old_images)
         self.start_sibling(old_images["backend"])
         previous_core = environment_file(PROJECT / ".env").get("GOBGP_CORE_IMAGE_VERSION")
@@ -528,6 +536,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--images-dir", type=Path, required=True)
     parser.add_argument("--previous-release")
+    parser.add_argument("--releases-file", type=Path)
     parser.add_argument("--release-assets", type=Path)
     args = parser.parse_args()
     smoke = DeliverySmoke(args)

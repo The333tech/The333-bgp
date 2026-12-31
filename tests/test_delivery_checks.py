@@ -13,7 +13,7 @@ from unittest.mock import patch
 from delivery_smoke import (
     QuietFiles,
     DeliverySmoke, REPOSITORIES, candidate_archive, extract, fetch, published_baseline, upgrade_images, validate_refs,
-    verify_release_assets,
+    verified_previous, verify_release_assets,
 )
 
 
@@ -60,6 +60,30 @@ class DeliveryCheckTests(unittest.TestCase):
         releases.append({"tag_name": "v0.97.12b", "draft": True})
         self.assertEqual(published_baseline(releases, "0.98b"), "0.97.11b")
         self.assertEqual(published_baseline(releases[::-1], "0.98b"), "0.97.11b")
+
+    def test_predecessor_metadata_needs_no_anonymous_api_calls(self):
+        refs = {role: repo + "@sha256:" + "1" * 64 for role, repo in REPOSITORIES.items()}
+        base = "https://github.com/The333tech/The333-bgp/releases/download/v1.0b/"
+        name = "the333-bgp-v1.0b.tar.gz"
+        files = {name: b"archive", "update-manifest.json": json.dumps({
+            "versions": [{"version": "1.0b", "images": refs}]}).encode()}
+        release = {"tag_name": "v1.0b", "assets": [
+            {"name": file, "browser_download_url": base + file, "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+            for file, data in files.items()]}
+        with tempfile.TemporaryDirectory() as tmp, patch("delivery_smoke.fetch") as download:
+            for invalid in ([], [dict(release, draft=True)], [release, release]):
+                with self.assertRaisesRegex(RuntimeError, "one published predecessor"):
+                    verified_previous("1.0b", Path(tmp), invalid)
+            download.assert_not_called()
+            download.side_effect = lambda url: files[url.removeprefix(base)]
+            self.assertEqual(verified_previous("1.0b", Path(tmp), [release]), (Path(tmp) / name, refs))
+            self.assertEqual(download.call_count, 2)
+            files[name] = b"corrupt"
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                verified_previous("1.0b", Path(tmp), [release])
+            release["assets"][0]["browser_download_url"] = "https://other.invalid/file"
+            with self.assertRaisesRegex(RuntimeError, "unexpected published asset URL"):
+                verified_previous("1.0b", Path(tmp), [release])
 
     def test_upgrade_with_only_one_published_release(self):
         releases = [{"tag_name": "v0.97b"}]
