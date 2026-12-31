@@ -38,7 +38,7 @@ log() {
 
 operation_stage() {
   [[ -n "${THE333_UPDATE_OPERATION_FILE:-}" ]] || return 0
-  python3 - "$1" "${2:-}" <<'PY'
+  python3 - "$1" "${2:-}" "${3:-}" <<'PY'
 import json
 import os
 import tempfile
@@ -55,7 +55,11 @@ if sys.argv[2]:
     state["version"] = sys.argv[2]
 if stage == "activating":
     state["mutated"] = True
-state["history"] = (state.get("history", []) + [{"stage": stage, "time": state["updated_at"]}])[-30:]
+if stage == "backup" and sys.argv[3]:
+    state["backup_container"] = sys.argv[3]
+else:
+    state.pop("backup_container", None)
+    state["history"] = (state.get("history", []) + [{"stage": stage, "time": state["updated_at"]}])[-30:]
 fd, name = tempfile.mkstemp(dir=path.parent, prefix=".stage-")
 try:
     with os.fdopen(fd, "w") as handle:
@@ -64,6 +68,11 @@ try:
         os.fsync(handle.fileno())
         os.fchmod(handle.fileno(), 0o644)
     os.replace(name, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 finally:
     Path(name).unlink(missing_ok=True)
 PY
@@ -445,7 +454,7 @@ resume_backend_after_interrupted_backup() {
   set +e
   if [[ "${backend_was_running:-false}" == "true" ]]; then
     log "Backup interrupted by ${signal}; starting backend before exit."
-    docker_cli start the333-bgp-backend >/dev/null 2>&1 || true
+    docker_cli start "${backend_container}" >/dev/null 2>&1 || true
   fi
   [[ -n "${archive:-}" ]] && rm -f "${archive}"
   [[ "${signal}" == "INT" ]] && exit 130
@@ -468,7 +477,15 @@ make_backup() {
   if docker_cli container inspect the333-bgp-backend >/dev/null 2>&1 \
     && [[ "$(docker_cli inspect -f '{{.State.Running}}' the333-bgp-backend 2>/dev/null || true)" == "true" ]]; then
     log "Pausing backend briefly to create a consistent update backup; GoBGP remains online."
-    docker_cli stop --time 30 the333-bgp-backend >/dev/null \
+    local backend_container=the333-bgp-backend
+    if [[ -n "${THE333_UPDATE_OPERATION_FILE:-}" ]]; then
+      local snapshot
+      snapshot="$(docker_cli inspect -f '{{if .State.Running}}{{.Id}}|{{.State.StartedAt}}{{end}}' the333-bgp-backend)"
+      backend_container="${snapshot%%|*}"
+      [[ "${snapshot}" =~ ^[0-9a-f]{64}[|].+$ ]] || fail_update backup_failed "backend identity changed"
+      operation_stage backup "" "${snapshot}" || fail_update backup_failed "cannot record backend identity"
+    fi
+    docker_cli stop --time 30 "${backend_container}" >/dev/null \
       || fail_update backup_failed "backend could not be paused for a consistent update backup"
     backend_was_running="true"
     trap 'resume_backend_after_interrupted_backup INT' INT
@@ -484,7 +501,7 @@ make_backup() {
 
   if [[ "${backend_was_running}" == "true" ]]; then
     log "Starting backend after the backup snapshot."
-    if ! docker_cli start the333-bgp-backend >/dev/null || ! wait_backend_after_backup; then
+    if ! docker_cli start "${backend_container}" >/dev/null || ! wait_backend_after_backup; then
       restart_rc=1
     fi
   fi

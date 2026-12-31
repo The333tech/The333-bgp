@@ -75,6 +75,10 @@ test("compact polling, schedule, feed dates and correlated apply history", async
     freshness: { "test-feed": { fetched_at: time, unchanged_since: time, last_modified: time } }, time
   } }));
   await context.route("**/backend/api/update-history", route => route.fulfill({ json: {
+    recovery: [
+      { time: "2026-12-01T04:02:30Z", code: "ready", actions: ["backup_start", "verified"] },
+      { time: "2026-12-01T04:00:00Z", code: "address", actions: [] },
+    ],
     ok: true, count: 1, history: [{ ok: true, time, trigger: "manual", final_count: 2,
       operation_id: "abcdef001234", settings_changed: ["sources", "modules"],
       added: 1, deleted: 0, unchanged: 1, duration_seconds: 4, selected_sources: ["test-feed"] }]
@@ -95,6 +99,16 @@ test("compact polling, schedule, feed dates and correlated apply history", async
   await page.locator(".source-card").screenshot({ path: testInfo.outputPath("source-changes-mobile.png") });
   await page.setViewportSize({ width: 1440, height: 1000 });
   await nav("История");
+  const recovery = page.locator(".history-project-event").filter({ hasText: "Проверка запуска" });
+  await expect(recovery.first()).toContainText("Проверена прежняя версия");
+  await expect(recovery.last()).toContainText("Ожидание IP-адреса");
+  const reason = recovery.first().locator(".service-job-meta > span:not(.pill)");
+  const readable = () => reason.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1);
+  expect(await readable()).toBeTruthy();
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await readable()).toBeTruthy();
+  await recovery.first().screenshot({ path: testInfo.outputPath("recovery-mobile.png") });
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await expect(page.locator(".history-entry").first()).toContainText("Изменения настроек: источники, модули");
   await expect(page.locator(".history-entry").first()).toContainText("#abcdef00");
   await expect(page.locator(".dashboard:has(.history-entry)")).toHaveCSS("opacity", "1");

@@ -18,6 +18,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.update_runner import prepare_runtime, run_command
+from app.recovery_monitor import monitor
 from app.storage_retention import StorageError, portal_storage
 
 
@@ -476,6 +477,7 @@ def main() -> int:
     try:
         with UnixHTTPServer(str(SOCKET_PATH), UpdaterHandler) as server:
             secure_socket_permissions()
+            threading.Thread(target=monitor, args=(PROJECT_DIR,), name="lan-recovery", daemon=True).start()
             print(f"[host-updater] listening on {SOCKET_PATH}", flush=True)
             server.serve_forever(poll_interval=0.5)
             return 75 if server.restart_requested else 0

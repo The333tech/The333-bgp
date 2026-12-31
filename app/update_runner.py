@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.maintenance import ACTIVE_STATUSES, read_state, write_state
+from app.storage_retention import Docker, StorageError
 from app.update_failures import safe_failure
 
 
@@ -81,7 +82,7 @@ def run_command(project: Path, arguments: list[str], request_id: str, channel: s
         state = {"request_id": request_id, "status": "running", "stage": "preflight",
                  "version": version, "previous_version": (project / "VERSION").read_text().strip(),
                  "channel": channel, "started_at": timestamp(), "updated_at": timestamp(),
-                 "history": [], "mutated": False}
+                 "history": [], "mutated": False, "controller_holds_locks": True}
         write_state(directory, state)
         with (directory / "writes.lock").open("r+") as gate:
             deadline = time.monotonic() + 30
@@ -95,7 +96,16 @@ def run_command(project: Path, arguments: list[str], request_id: str, channel: s
                         write_state(directory, state)
                         return {**state, "ok": False}
                     time.sleep(0.1)
-            return _execute(project, arguments, environment, timeout, capture, directory, started, controller)
+            return _execute(project, arguments, environment, timeout, capture, directory, started,
+                            (owner.fileno(), gate.fileno()), controller)
+
+
+def verify_images(project: Path, version: str) -> None:
+    try:
+        Docker(["docker", "--host=unix:///var/run/docker.sock"]).current_images(
+            project, product_version=version)
+    except (StorageError, ValueError, TypeError, KeyError) as exc:
+        raise RuntimeError("runtime images do not match installed release; verify Compose and digests") from exc
 
 
 def recover_operation(project: Path, environment: dict[str, str]) -> dict:
@@ -126,6 +136,7 @@ def recover_operation(project: Path, environment: dict[str, str]) -> dict:
                                    check=False)
             if check.returncode != 0:
                 raise RuntimeError("runtime status check failed; repair or restore the installation first")
+            verify_images(project, current_version)
             status = "succeeded" if current_version == state["version"] else (
                 "rolled_back" if state.get("mutated") else "failed")
             state.update(status=status, stage="verified_recovery", ok=status == "succeeded",
@@ -137,7 +148,8 @@ def recover_operation(project: Path, environment: dict[str, str]) -> dict:
 
 
 def _execute(project: Path, arguments: list[str], environment: dict[str, str], timeout: int,
-             capture: bool, directory: Path, started: float, controller: Path | None = None) -> dict:
+             capture: bool, directory: Path, started: float, locks: tuple[int, int],
+             controller: Path | None = None) -> dict:
     env = {**environment, "THE333_UPDATE_OPERATION_FILE": str(directory / "operation.json"),
            "THE333_UPDATE_RUNNER_ACTIVE": "true"}
     timed_out = False
@@ -147,9 +159,10 @@ def _execute(project: Path, arguments: list[str], environment: dict[str, str], t
             # Host API always uses the installed executable. Only the release CLI
             # can supply its own verified code tree; request data cannot set this.
             executable = (controller or project) / "scripts" / "the333bgp.sh"
+            # A surviving controller must retain both locks if its parent is killed.
             process = subprocess.Popen(["/bin/bash", str(executable),
                                         *arguments], cwd=project, env=env, start_new_session=True,
-                                       stdout=output if capture else None,
+                                       pass_fds=locks, stdout=output if capture else None,
                                        stderr=subprocess.STDOUT if capture else None)
             try:
                 returncode = process.wait(timeout=timeout)

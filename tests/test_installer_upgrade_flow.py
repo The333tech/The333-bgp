@@ -1106,11 +1106,18 @@ class InstallerUpgradeFlowTests(unittest.TestCase):
                       return 0
                       ;;
                     inspect)
+                      if [[ "$3" == *StartedAt* ]]; then
+                        printf '%064d|2026-01-01T10:00:00Z\n' 1
+                        return 0
+                      fi
                       printf 'running-inspect\n' >> "${event_log}"
                       printf 'true\n'
                       return 0
                       ;;
                     stop|start)
+                      if [[ "${THE333_ARCHIVE_SIGNAL:-}" == "KILL" && "$1" == "stop" ]]; then
+                        grep -q "${4}|2026-01-01T10:00:00Z" "$THE333_UPDATE_OPERATION_FILE" || exit 75
+                      fi
                       printf '%s\n' "$1" >> "${event_log}"
                       return 0
                       ;;
@@ -1121,6 +1128,9 @@ class InstallerUpgradeFlowTests(unittest.TestCase):
                 }
                 create_update_backup_archive() {
                   printf 'archive\n' >> "${event_log}"
+                  if [[ "${THE333_ARCHIVE_SIGNAL:-}" == "KILL" ]]; then
+                    kill -KILL $$
+                  fi
                   if [[ "${THE333_ARCHIVE_SIGNAL:-}" == "TERM" ]]; then
                     kill -TERM $$
                   fi
@@ -1145,6 +1155,10 @@ class InstallerUpgradeFlowTests(unittest.TestCase):
         environment = os.environ.copy()
         environment["THE333_ARCHIVE_FAIL"] = "true" if archive_failure else "false"
         environment["THE333_ARCHIVE_SIGNAL"] = archive_signal
+        if archive_signal == "KILL":
+            operation = self.root / "operation.json"
+            operation.write_text(json.dumps({"status": "running", "stage": "backup", "mutated": False}))
+            environment["THE333_UPDATE_OPERATION_FILE"] = str(operation)
         result = subprocess.run(
             ["bash", str(harness), str(patched), str(self.root / "update-backups"), str(event_log)],
             cwd=self.root,
@@ -1156,6 +1170,15 @@ class InstallerUpgradeFlowTests(unittest.TestCase):
         )
         events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
         return result, events
+
+    def test_abrupt_loss_after_stop_records_only_the_original_backend(self) -> None:
+        result, events = self._run_update_backup_harness(archive_signal="KILL")
+        self.assertEqual(result.returncode, -9, result.stderr)
+        self.assertEqual(events[-2:], ["stop", "archive"])
+        state = json.loads((self.root / "operation.json").read_text())
+        self.assertEqual(state["backup_container"], "0" * 63 + "1|2026-01-01T10:00:00Z")
+        self.assertFalse(state["mutated"])
+        self.assertEqual(state["stage"], "backup")
 
     def test_update_backup_pauses_and_restores_running_backend(self) -> None:
         result, events = self._run_update_backup_harness()

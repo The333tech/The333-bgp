@@ -311,10 +311,14 @@ class StorageRetentionTests(unittest.TestCase):
                 return json.dumps({"services": {i["service"]: {"image": i["reference"]} for i in expected}})
             image = next(i for i in expected if i["service"] == arguments[-1])
             return json.dumps({"image": image["id"], "reference": image["reference"], "labels": {
+                "org.opencontainers.image.version": "older" if image["service"] == SERVICES[0] else "1.0",
                 "com.docker.compose.service": image["service"], "com.docker.compose.project.working_dir": str(self.project)}})
         docker = Docker()
         with patch.object(docker, "run", side_effect=command), patch.object(docker, "image", side_effect=self.docker.image):
             self.assertEqual(docker.current_images(self.project), expected)
+            self.assertEqual(docker.current_images(self.project, product_version="1.0"), expected)
+            with self.assertRaisesRegex(StorageError, "version differs"):
+                docker.current_images(self.project, product_version="2.0")
 
     def test_foreign_alias_protects_old_image(self):
         self.three_updates()

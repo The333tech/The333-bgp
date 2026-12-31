@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { motion } from "motion/react";
 import type { PortalData } from "../types/portal";
+import type { RecoveryEvent } from "../types/api";
 import { formatDate, formatRuUnit } from "../lib/format";
 import {
   triggerLabel,
@@ -14,6 +15,46 @@ import {
 import { InfoTip } from "../components/ui/Hints";
 import { MetricCard } from "../components/ui/Cards";
 import { portalEventTimestamp, jobToPortalEvent } from "../components/RouteTasks";
+
+const recoveryMessages: Record<string, string> = {
+  address: "Ожидание IP-адреса сервера",
+  configuration: "Параметры контейнера или сети отличаются от настроек проекта",
+  stopped: "Контейнер остановлен. Автозапуск пропущен",
+  transition: "Контейнер меняет состояние",
+  network: "Сеть контейнера ещё не готова",
+  port: "Порт не привязан к адресу сервера",
+  health: "Ожидание готовности контейнеров",
+  portal: "Портал не отвечает",
+  proxy: "Портал пока не видит backend или GoBGP",
+  routes: "Ожидание готовности таблицы маршрутов",
+  peer: "Нет связи с одним или несколькими BGP-пирами",
+  paused: "Сервисы готовы. Публикация BGP остаётся на паузе",
+  ready: "Портал, таблица маршрутов и BGP-пиры готовы",
+  inspect: "Не удалось проверить контейнеры или сеть Docker",
+  unavailable: "Не удалось проверить готовность сервисов",
+  manual: "Прерванное обновление требует проверки на сервере",
+  images: "Не удалось подтвердить версии и образы контейнеров",
+};
+
+const recoveryActions: Record<string, string> = {
+  start: "Запуск после получения IP",
+  network: "Восстановлено подключение к сети",
+  backup_start: "Backend запущен после прерванного копирования",
+  verified: "Проверена прежняя версия. Обновление не применялось",
+};
+
+function recoveryEvent(row: RecoveryEvent): ReturnType<typeof jobToPortalEvent> {
+  const ready = row.code === "ready" || row.code === "paused";
+  const manual = ["manual", "images", "configuration"].includes(row.code);
+  return {
+    id: `recovery:${row.time}`, time: row.time,
+    title: "Проверка запуска", subtitle: formatDate(row.time),
+    statusLabel: ready ? "Готово" : manual ? "Нужна проверка" : "Не готово",
+    tone: ready ? "ok" : manual ? "bad" : "warn",
+    summary: [...row.actions.map(action => recoveryActions[action]),
+      recoveryMessages[row.code] ?? "Состояние не определено"].filter(Boolean).join(" · "),
+  };
+}
 
 export function HistoryPage({ data }: { data: PortalData }) {
   const [limit, setLimit] = useState(25);
@@ -41,8 +82,11 @@ export function HistoryPage({ data }: { data: PortalData }) {
     : "Ошибок в истории маршрутов нет.";
   const latest = history[history.length - 1] ?? null;
   const changedCount = history.filter((item) => (item.added ?? 0) > 0 || (item.deleted ?? 0) > 0).length;
-  const projectEvents = (data.jobs?.jobs ?? [])
-    .map(jobToPortalEvent)
+  const events = [
+    ...(data.jobs?.jobs ?? []).map(jobToPortalEvent),
+    ...(data.history?.recovery ?? []).map(recoveryEvent),
+  ];
+  const projectEvents = events
     .sort((a, b) => portalEventTimestamp(b) - portalEventTimestamp(a))
     .slice(0, limit);
 
@@ -131,7 +175,7 @@ export function HistoryPage({ data }: { data: PortalData }) {
             <div>
               <h2>История событий портала</h2>
               <div className="panel-subtitle">
-                Показано {projectEvents.length} из {data.jobs?.jobs.length ?? 0} задач и системных событий.
+                Показано {projectEvents.length} из {events.length} задач и системных событий.
               </div>
             </div>
           </div>
