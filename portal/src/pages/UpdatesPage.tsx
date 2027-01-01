@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { motion } from "motion/react";
 import type { AuthState } from "../api/client";
 import { StorageMaintenance } from "../components/StorageMaintenance";
+import { UpdatePreflight } from "../components/UpdatePreflight";
 import type { ProductUpdatesResponse, ProductUpdateVersion } from "../components/useProductUpdates";
 import {
   PRODUCT_VERSION,
@@ -140,18 +141,13 @@ export function UpdatesPage({ auth, updates, checking, error, onRefresh, onStart
             ))}
           </div>
 
-          <div className="timezone-actions updates-actions">
-            <button className="ghost-button" type="button" disabled={busy || checking} onClick={() => void onRefresh()}>
-              Проверить обновления
-            </button>
-            <button className="primary-button" type="button" disabled={busy || checking || !manifestAvailable || !updateEnabled || !selectedVersion || !selectedIsNewer} onClick={startProductUpdate}>
-              {selectedIsNewer
-                ? "Обновить выбранную версию"
-                : selectedVersion?.version === currentVersion
-                  ? "Обновление не требуется"
-                  : "Установлена более новая версия"}
-            </button>
-          </div>
+          <UpdatePreflight
+            key={JSON.stringify([selectedVersion?.version, selectedVersion?.channel, selectedVersion?.core_version, manifestAvailable, updateEnabled])}
+            auth={auth} busy={busy} checking={checking} onRefresh={onRefresh} onStart={startProductUpdate}
+            target={manifestAvailable && updateEnabled && selectedIsNewer ? selectedVersion : undefined}
+            label={selectedIsNewer ? "Обновить выбранную версию" : selectedVersion?.version === currentVersion
+              ? "Обновление не требуется" : "Установлена более новая версия"}
+          />
           {updateStateKnown && !updateEnabled && (
             <div className="panel-subtitle updates-disabled-note">
               Обновление из портала выключено в настройках сервера. На VM можно обновиться командой:

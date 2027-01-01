@@ -641,7 +641,7 @@ def read_product_version() -> str:
     except Exception:
         pass
 
-    return "0.99.1b"
+    return "0.99.2b"
 
 
 def product_version_weight(value: str) -> tuple[int, int, int, int]:
@@ -725,10 +725,12 @@ def update_manifest_from_github_releases(releases: list[Any]) -> dict[str, Any]:
         archive_url = str(archive.get("browser_download_url", "") or "")
         if not re.fullmatch(r"[0-9a-fA-F]{64}", sha256) or not archive_url.startswith("https://"):
             continue
+        notes = str(release.get("body", "") or "")
+        core = re.findall(r"(?m)^<!-- the333-core: ([0-9]+\.[0-9]+\.[0-9]+-r[0-9]+) -->\s*$", notes)
         body_lines = [
             line.strip().lstrip("-* ").strip()
-            for line in str(release.get("body", "") or "").splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
+            for line in notes.splitlines()
+            if line.strip() and not line.lstrip().startswith(("#", "<!-- the333-core:"))
         ]
         versions.append(
             {
@@ -740,6 +742,7 @@ def update_manifest_from_github_releases(releases: list[Any]) -> dict[str, Any]:
                 "recommended": False,
                 "archive_url": archive_url,
                 "sha256": sha256,
+                "core_version": core[0] if len(core) == 1 else None,
                 "changelog": body_lines[:20],
             }
         )
@@ -4519,6 +4522,23 @@ async def api_product_version(_: str = Depends(require_auth)) -> JSONResponse:
             "time": now_iso(),
         }
     )
+
+
+@app.get("/api/product/update/impact")
+def api_update_impact(_: str = Depends(require_auth)) -> JSONResponse:
+    if not HOST_UPDATER_SOCKET or not HOST_UPDATER_TOKEN or "CHANGE_ME" in HOST_UPDATER_TOKEN:
+        raise HTTPException(503, "Служба обновлений не настроена.")
+    try:
+        with httpx.Client(transport=httpx.HTTPTransport(uds=HOST_UPDATER_SOCKET),
+                          base_url="http://localhost", timeout=7, trust_env=False) as client:
+            response = client.get("/api/update-impact", headers={"x-the333-updater-token": HOST_UPDATER_TOKEN})
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict) or "service" not in data:
+                raise ValueError
+    except (httpx.HTTPError, ValueError, OSError) as exc:
+        raise HTTPException(503, "Не удалось проверить конфигурацию сервера.") from exc
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/product/updates")

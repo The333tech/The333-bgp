@@ -93,6 +93,29 @@ class HostUpdaterApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertNotIn("private path", response.text)
 
+    def test_impact_requires_both_auth_checks_and_fresh_host_data(self):
+        os.environ.setdefault("WEB_PASSWORD", "unit-test-password")
+        import app.main as main
+        from fastapi.testclient import TestClient
+
+        self.assertEqual(self.client.get("/api/update-impact").status_code, 403)
+        route = "/api/product/update/impact"
+        client = TestClient(main.app)
+        self.addCleanup(client.close)
+        self.assertEqual(client.get(route).status_code, 401)
+        self.enterContext(patch.object(main, "find_auth_session", return_value=("sid", {"csrf_token": "fixture"})))
+        self.enterContext(patch.object(main, "HOST_UPDATER_SOCKET", str(self.socket_path)))
+        self.enterContext(patch.object(main, "HOST_UPDATER_TOKEN", "unit-test-token"))
+        with patch.object(updater, "inspect_host", return_value={"service": "refresh"}) as check:
+            response = client.get(route)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(response.json(), {"service": "refresh"})
+            check.assert_called_once_with(updater.PROJECT_DIR)
+            check.return_value = {"service": "ready"}
+            self.assertEqual(client.get(route).json(), {"service": "ready"})
+            with patch.object(main, "HOST_UPDATER_TOKEN", "wrong"):
+                self.assertEqual(client.get(route).status_code, 503)
+
     def test_runtime_status_requires_token_and_returns_allowlisted_payload(self) -> None:
         self.assertEqual(self.client.get("/api/runtime").status_code, 403)
 

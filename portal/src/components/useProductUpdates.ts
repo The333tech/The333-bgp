@@ -3,6 +3,7 @@ import { apiFetch, type AuthState } from "../api/client";
 
 export type ProductUpdateVersion = {
   version: string;
+  core_version?: string | null;
   title?: string;
   channel?: "stable" | "beta" | string;
   status?: string;

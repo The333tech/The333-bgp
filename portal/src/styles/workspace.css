@@ -64,6 +64,16 @@ body .metric-value { font-size: 26px; font-weight: 630; line-height: 1.2; margin
 body .metric-note { font-size: 12px; margin-top: 5px; }
 .workspace .updates-page > .action-status-box { margin-top: 0; border-left: 3px solid var(--blue); }
 .workspace .updates-version-row.active { border-color: var(--accent); background: #28231e; }
+.workspace .update-impact { display: flex; align-items: flex-start; gap: 8px; margin-block: 12px; }
+.update-impact svg { flex: none; margin-top: 2px; }
+.update-impact span, .update-impact-dialog p { overflow-wrap: anywhere; }
+.update-service-note { margin-top: 18px; border-top: 1px solid var(--border-1); padding-top: 14px; font-size: 13px; line-height: 1.5; }
+.update-service-note p { margin: 6px 0; color: var(--text-3); }
+.update-service-note code { display: block; overflow-wrap: anywhere; user-select: all; }
+.update-service-note button { margin-top: 6px; }
+.update-impact-dialog .timezone-actions { justify-content: flex-end; flex-wrap: wrap; }
+.update-impact-dialog h2 { font-size: 19px; margin: 0; }
+.update-impact-dialog p { line-height: 1.5; }
 .backup-modal :is(.backup-meta-grid > div, .backup-panel-actions > button, .restore-button,
     .restore-target-card, .backup-row, .backup-auto-settings, .backup-auto-number input) { border-radius: 6px; }
 .backup-modal :is(.backup-meta-grid strong, .backup-panel h3, .backup-row strong, .restore-target-card strong) { font-weight: 600; }

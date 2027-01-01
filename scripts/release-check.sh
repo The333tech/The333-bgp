@@ -83,6 +83,7 @@ required_files=(
   "app/recovery_monitor.py"
   "app/session_store.py"
   "app/update_runner.py"
+  "app/update_impact.py"
   "app/update_failures.py"
   "app/update_storage.py"
   "app/storage_retention.py"
@@ -166,6 +167,7 @@ source_required_files=(
   "tests/test_release_archive_and_env_migration.py"
   "tests/test_security_helpers.py"
   "tests/test_update_lifecycle.py"
+  "tests/test_update_impact.py"
   "tests/test_lan_recovery.py"
   "tests/test_recovery_monitor.py"
   "tests/test_update_failures.py"
@@ -237,7 +239,7 @@ case "${placeholder_scan_status}" in
 esac
 
 "${PYTHON_BIN}" -m py_compile app/main.py app/route_schedule.py app/route_origins.py app/route_history.py app/rib_evidence.py app/dns_resolver.py app/storage_retention.py scripts/storage-maintenance.py scripts/host-updater.py scripts/extract-release.py scripts/migrate-env.py
-"${PYTHON_BIN}" -m py_compile app/lan_recovery.py app/recovery_monitor.py app/maintenance.py app/update_runner.py
+"${PYTHON_BIN}" -m py_compile app/lan_recovery.py app/recovery_monitor.py app/maintenance.py app/update_runner.py app/update_impact.py
 bash -n install.sh
 bash -n docker/gobgp-entrypoint.sh
 bash -n docker/backend-entrypoint.sh

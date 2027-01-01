@@ -18,6 +18,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.update_runner import prepare_runtime, run_command
+from app.update_impact import inspect_host
 from app.recovery_monitor import monitor
 from app.storage_retention import StorageError, portal_storage
 
@@ -380,6 +381,12 @@ class UpdaterHandler(BaseHTTPRequestHandler):
             STORAGE_LOCK.release()
 
     def do_GET(self) -> None:
+        if self.path == "/api/update-impact":
+            if not self.authenticated():
+                self.send_json(403, {"ok": False})
+                return
+            self.send_json(200, inspect_host(PROJECT_DIR))
+            return
         if self.path == "/api/storage":
             self.handle_storage()
             return

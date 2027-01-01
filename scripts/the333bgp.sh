@@ -651,6 +651,10 @@ status() {
   validate_prebuilt_images
   compose ps
 
+  if [[ -f "${PROJECT_DIR}/app/update_impact.py" ]]; then
+    THE333_PROJECT_DIR="${PROJECT_DIR}" python3 -B "${PROJECT_DIR}/app/update_impact.py" \
+      || log "Не удалось проверить автозапуск службы обновлений."
+  fi
   if ! systemctl is-active --quiet "${HOST_UPDATER_SERVICE}" || [[ ! -S /run/the333-bgp/updater.sock ]]; then
     log "Host updater service or its Unix socket is not ready."
     if docker_cli ps --format '{{.Names}}' | grep -Fxq 'the333-host-updater'; then
@@ -1610,6 +1614,7 @@ update_project() {
 
   if [[ "${NON_INTERACTIVE}" != "true" ]]; then
     require_tty
+    log "При замене Core или смене Docker Compose возможен перерыв BGP до восстановления маршрутов."
     read -r -p "Update The333-BGP from $(current_version)? Type YES: " answer </dev/tty
     [[ "${answer}" == "YES" ]] || fail "cancelled"
   fi
@@ -1627,6 +1632,8 @@ update_project() {
     cleanup_release_directory "${release_tmp}"
     fail_update release_invalid "release has no valid routing-core version; existing containers and project files were not changed"
   fi
+  THE333_PROJECT_DIR="${PROJECT_DIR}" python3 -B "${CONTROLLER_DIR}/app/update_impact.py" "${target_core_version}" \
+    || log "Не удалось проверить Compose. Возможен перерыв BGP."
   if ! check_update_disk_space "${target_core_version}" images "${release_dir}"; then
     cleanup_release_directory "${release_tmp}"
     fail "disk-space recheck failed before release activation; existing containers and project files were not changed"
