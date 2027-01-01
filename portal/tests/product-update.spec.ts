@@ -16,7 +16,9 @@ const pauseFailure = {
 async function fixture(context: BrowserContext) {
   const session = { csrf_token: "test", expires_at: "2099-01-01T00:00:00Z" };
   const server = { operation: null as any, posts: 0, offline: false, expired: false, ready: false, reject: false,
-    omitLatest: false, latestBeta: "0.85b", updateChecks: 0, manifestOffline: false, manifestInvalid: false };
+    omitLatest: false, latestBeta: "0.85b", updateChecks: 0, manifestOffline: false, manifestInvalid: false,
+    impactOffline: false, core: "4.9.0-r5", impact: { service: "ready", standard_path: true,
+      core_version: "4.9.0-r5", compose_created: "5.1.4", compose_installed: "5.1.4" } };
   await context.route("**/backend/**", async (route) => {
     const path = new URL(route.request().url()).pathname.replace("/backend", "");
     if (path === "/auth/session") return route.fulfill({ json: session });
@@ -28,6 +30,9 @@ async function fixture(context: BrowserContext) {
         current_version: server.ready ? "0.85b" : "0.84.1b",
         blocked: ["running", "queued", "recovery_required"].includes(server.operation?.status) } });
     }
+    if (path === "/api/product/update/impact") {
+      return route.fulfill(server.impactOffline ? { status: 503 } : { json: server.impact });
+    }
     if (path === "/api/product/updates") {
       server.updateChecks += 1;
       if (server.manifestOffline) return route.fulfill({ status: 503, body: "Unavailable" });
@@ -37,7 +42,7 @@ async function fixture(context: BrowserContext) {
       latest: server.omitLatest ? undefined : { stable: "0.84", beta: server.latestBeta },
       versions: [
         ...(server.latestBeta === "0.85b" ? [] : [{ version: server.latestBeta, channel: "beta", title: `v${server.latestBeta}` }]),
-        { version: "0.85b", channel: "beta", title: "v0.85b", changelog: ["Обновление"], status: "доступна" },
+        { version: "0.85b", channel: "beta", title: "v0.85b", core_version: server.core, changelog: ["Обновление"], status: "доступна" },
         { version: "0.84.1b", channel: "beta", title: "v0.84.1b", status: "доступна" },
         { version: "0.84", channel: "stable", title: "v0.84", status: "доступна" },
         { version: "0.83", channel: "stable", title: "v0.83", status: "доступна" },
@@ -64,6 +69,65 @@ async function start(page: Page) {
   await page.getByRole("button", { name: "Обновить выбранную версию" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
 }
+
+test("rechecks Compose before the POST and requires a separate confirmation", async ({ page, context }, testInfo) => {
+  const server = await fixture(context);
+  await page.goto("/");
+  await page.getByTitle("Открыть страницу обновлений портала").click();
+  const startButton = page.getByRole("button", { name: "Обновить выбранную версию" });
+  await expect(startButton).toBeEnabled();
+  await expect(page.getByText(/Docker Compose изменился/)).toHaveCount(0);
+  server.impact.compose_installed = "5.8.1";
+  await startButton.click();
+  const warning = page.getByRole("dialog", { name: "Возможен перерыв BGP" });
+  await expect(warning).toContainText("с 5.1.4 на 5.8.1");
+  await page.screenshot({path: testInfo.outputPath("compose-warning.png")});
+  await warning.getByRole("button", { name: "Отмена" }).click();
+  await expect(warning).not.toBeVisible();
+  expect(server.posts).toBe(0);
+  await startButton.click();
+  await warning.getByRole("button", { name: "Продолжить обновление" }).click();
+  await expect.poll(() => server.posts).toBe(1);
+});
+
+test("service repair is offered only for a stock unit and can be rechecked", async ({ page, context }, testInfo) => {
+  const server = await fixture(context);
+  server.impact.service = "refresh";
+  server.core = "4.9.0-r6";
+  await page.goto("/");
+  await page.getByTitle("Открыть страницу обновлений портала").click();
+  const command = page.getByText("bash /opt/the333-bgp/scripts/the333bgp.sh install-updater-service");
+  await expect(command).toBeVisible();
+  await expect(page.getByText(/Меняется GoBGP Core/)).toBeVisible();
+  await expect(page.locator(".updates-page")).toHaveCSS("opacity", "1");
+  await page.screenshot({path: testInfo.outputPath("unit-drift.png"),fullPage:true});
+  server.impact.service = "custom";
+  const retry = page.getByRole("button", { name: "Проверить службу" });
+  await retry.click();
+  await expect(page.getByText(/Настройки отличаются от штатных/)).toBeVisible();
+  await expect(command).toHaveCount(0);
+  server.impact.service = "ready";
+  await retry.click();
+  await expect(page.getByRole("button", { name: "Проверить обновления" })).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  expect(server.posts).toBe(0);
+});
+
+test("unavailable impact check cannot silently start an update on mobile", async ({ page, context }, testInfo) => {
+  const server = await fixture(context);
+  server.impactOffline = true;
+  await page.setViewportSize({ width: 375, height: 740 });
+  await page.goto("/");
+  await page.locator(".mobile-update-button").click();
+  await page.getByRole("button", { name: "Обновить выбранную версию" }).click();
+  const warning = page.getByRole("dialog", { name: "Возможен перерыв BGP" });
+  await expect(warning).toContainText("исключить нельзя");
+  expect(await warning.evaluate(d => d.scrollWidth <= d.clientWidth + 1)).toBeTruthy();
+  await page.screenshot({path: testInfo.outputPath("unknown-mobile.png")});
+  await page.keyboard.press("Escape");
+  await expect(warning).not.toBeVisible();
+  expect(server.posts).toBe(0);
+});
 
 test("storage report requires confirmation, expires on conflict and never submits paths", async ({ page, context }, testInfo) => {
   const server = await fixture(context);

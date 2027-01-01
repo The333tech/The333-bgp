@@ -30,6 +30,15 @@ def unordered_releases():
 
 
 class UpdateDiscoveryTests(unittest.TestCase):
+    def test_core_marker_is_optional_unambiguous_and_not_a_changelog_entry(self):
+        marker = "<!-- the333-core: 4.9.0-r5 -->"
+        for body, expected in [(marker, "4.9.0-r5"), ("", None), (marker + "\n" + marker, None),
+                               ("<!-- the333-core: invalid -->", None)]:
+            row = {**release("1.0"), "body": "Release notes\r\n" + body}
+            actual = main.update_manifest_from_github_releases([row])["versions"][0]
+            self.assertEqual(actual["core_version"], expected)
+            self.assertEqual(actual["changelog"], ["Release notes"])
+
     def test_backend_selects_newest_verified_version_in_each_channel(self):
         manifest = main.update_manifest_from_github_releases(unordered_releases())
         self.assertEqual(manifest["latest"], {"stable": "0.94", "beta": "0.94.1b"})

@@ -390,7 +390,10 @@ jobs:
           match = re.search(rf"(?ms)^##\s+{re.escape(version)}(?:\s|$).*?(?=^##\s+|\Z)", Path("CHANGELOG.md").read_text())
           if not match:
               raise SystemExit("release notes missing")
-          Path("dist/RELEASE_NOTES.md").write_text(match.group(0).strip() + "\n")
+          core = re.findall(r"(?m)^GOBGP_CORE_IMAGE_VERSION=([0-9]+\.[0-9]+\.[0-9]+-r[0-9]+)$", Path(".env.example").read_text())
+          if len(core) != 1:
+              raise SystemExit("missing or ambiguous Core version")
+          Path("dist/RELEASE_NOTES.md").write_text(match.group(0).strip() + f"\n\n<!-- the333-core: {core[0]} -->\n")
           PY
 
       - name: Publish GitHub Release

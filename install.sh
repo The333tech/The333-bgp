@@ -1564,6 +1564,7 @@ existing_install_flow() {
 
   if [[ -z "${action}" ]]; then
     require_tty
+    log "При обновлении возможен перерыв BGP, в том числе после смены Docker Compose."
     read -r -p "Что сделать? [u]pdate / [b]ackup / [r]epair / [s]tatus / [q]uit: " action </dev/tty
   fi
 
